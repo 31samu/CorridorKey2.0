@@ -6,7 +6,9 @@ import os
 import queue
 import shutil
 import subprocess
+import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -376,6 +378,58 @@ class SequentialVideoWindowReader:
         return model, foundation, review
 
 
+class FrameViewCache:
+    """Temporary BF16 model and display views for repeated frame-directory passes."""
+
+    def __init__(self, directory, shape_hw):
+        self.shape = (2, 3, *shape_hw)
+        self.frame_bytes = math.prod(self.shape) * 2
+        self.file = tempfile.TemporaryFile(dir=directory)
+
+    @classmethod
+    def build(cls, directory, meta, limit_mb):
+        paths = meta["frame_paths"]
+        size = len(paths) * math.prod(meta["shape_hw"]) * 12
+        if size > limit_mb * 2**20 or size > shutil.disk_usage(directory).free // 2:
+            print("  Skipping frame cache to stay within the temporary storage budget.")
+            return None
+        cache = cls(directory, meta["shape_hw"])
+        try:
+            # Bound outstanding frames, particularly for high-resolution inputs.
+            workers = max(1, min(4, (64 * 2**20) // cache.frame_bytes))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for start in range(0, len(paths), workers):
+                    pending = [pool.submit(preprocess_frame_dir_path, path, meta, need_model=True)
+                               for path in paths[start:start + workers]]
+                    for future in pending:
+                        model, display, _ = future.result()
+                        # NumPy has no native BF16. Preserve the bits without conversion.
+                        cache.file.write(torch.stack((model, display)).view(torch.int16).numpy())
+            cache.file.flush()
+            return cache
+        except BaseException:
+            cache.close()
+            raise
+
+    def read(self, index):
+        self.file.seek(index * self.frame_bytes)
+        data = bytearray(self.frame_bytes)
+        if self.file.readinto(data) != self.frame_bytes:
+            raise OSError("Incomplete temporary frame cache")
+        model, display = torch.frombuffer(data, dtype=torch.bfloat16).reshape(self.shape)
+        return model, display, display
+
+    def close(self):
+        self.file.close()
+
+
+def _frame_views(meta, index, *, need_model):
+    cache = meta.get("frame_cache")
+    if cache is not None:
+        return cache.read(index)
+    return preprocess_frame_dir_path(meta["frame_paths"][index], meta, need_model=need_model)
+
+
 class SequentialFrameDirWindowReader:
     def __init__(self, frame_dir: str, meta: dict):
         self.frame_dir = frame_dir
@@ -389,8 +443,7 @@ class SequentialFrameDirWindowReader:
 
     def _read_until(self, t_end: int):
         while self.next_t < t_end:
-            self.cache[self.next_t] = preprocess_frame_dir_path(
-                self.paths[self.next_t], self.meta, need_model=True)
+            self.cache[self.next_t] = _frame_views(self.meta, self.next_t, need_model=True)
             self.next_t += 1
 
     def window(self, t0: int, t1: int):
@@ -445,8 +498,7 @@ def iter_frame_dir_chunks(frame_dir: str, meta: dict, *, chunk_size: int,
         model_list = [] if need_model else None
         foundation_list = []
         while t < len(paths) and len(foundation_list) < chunk_size:
-            model, foundation, _review = preprocess_frame_dir_path(
-                paths[t], meta, need_model=need_model)
+            model, foundation, _review = _frame_views(meta, t, need_model=need_model)
             if need_model:
                 model_list.append(model)
             foundation_list.append(foundation)

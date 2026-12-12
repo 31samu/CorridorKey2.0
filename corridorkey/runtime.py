@@ -18,6 +18,7 @@ from .device import area_resize, empty_cache, memory_budget_gb, model_device, sy
 from .mps_attention import available as native_attention_available
 from .video_io import (
     ExrSequenceWriter,
+    FrameViewCache,
     ThreadedVideoWriter,
     WriterConfig,
     apply_linear_adjust,
@@ -129,6 +130,7 @@ class InferenceConfig:
     despill_strength: float = 0.5
     output_format: str = "video"
     exr_dtype: str = "half"
+    mps_cache_mb: int = 0
 
 
 # Peak GPU memory in GiB by megapixels of model input, measured at each Hann
@@ -261,7 +263,27 @@ def load_runtime_checkpoint(path: Path) -> dict:
     return torch.load(path, map_location="cpu", weights_only=False, mmap=True)
 
 
-def load_model(paths: RuntimePaths, device: str = "cuda") -> CorridorKeyV3:
+def _prepare_mps_inference(model, *, bf16: bool):
+    model.requires_grad_(False)
+    # FrozenFoundations calls only the MoGe encoder. Avoid moving the
+    # depth/normal prediction heads to unified GPU memory on each clip.
+    moge = model.foundations.moge
+    for name in ("neck", "points_head", "normal_head", "mask_head", "scale_head"):
+        if isinstance(getattr(moge, name, None), torch.nn.Module):
+            setattr(moge, name, None)
+    if bf16:
+        # Keep normalization, positional data and other parameters in FP32.
+        for module in model.modules():
+            if isinstance(module, (torch.nn.Linear, torch.nn.Conv1d, torch.nn.Conv2d,
+                                   torch.nn.Conv3d, torch.nn.ConvTranspose1d,
+                                   torch.nn.ConvTranspose2d, torch.nn.ConvTranspose3d)):
+                for param in module.parameters(recurse=False):
+                    if param.dtype == torch.float32:
+                        param.data = param.detach().bfloat16()
+
+
+def load_model(paths: RuntimePaths, device: str = "cuda", *,
+               mps_fast_load=False, mps_bf16=False) -> CorridorKeyV3:
     paths.validate()
     prepare_runtime_environment(paths)
     ckpt = load_runtime_checkpoint(paths.weights)
@@ -279,7 +301,9 @@ def load_model(paths: RuntimePaths, device: str = "cuda") -> CorridorKeyV3:
     print(f"Loading CorridorKey v2 runtime weights: {paths.weights}")
     model = CorridorKeyV3(**cfg)
     model._runtime_device = torch.device(device)
-    missing, unexpected = model.load_state_dict(ckpt["state_dict"], strict=False)
+    optimize = model._runtime_device.type == "mps" and (mps_fast_load or mps_bf16)
+    # Adopt checkpoint tensors directly instead of copying each into a fresh buffer.
+    missing, unexpected = model.load_state_dict(ckpt["state_dict"], strict=False, assign=optimize)
     train_missing = [k for k in missing if not k.startswith("foundations.")]
     train_unexpected = [k for k in unexpected if not k.startswith("foundations.")]
     if train_missing or train_unexpected:
@@ -289,6 +313,8 @@ def load_model(paths: RuntimePaths, device: str = "cuda") -> CorridorKeyV3:
     print(f"  loaded weights; omitted frozen foundation tensors={len(missing)}")
     model.eval()
     del ckpt
+    if optimize:
+        _prepare_mps_inference(model, bf16=mps_bf16)
     return model
 
 
@@ -887,6 +913,12 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             Path(str(foundation_prefix) + "_moge.f32"),
         ):
             safe_remove(p)
+        if is_dir and device.type == "mps" and cfg.mps_cache_mb > 0:
+            print(f"  Preparing temporary frame cache for {T_all} frames", flush=True)
+            try:
+                meta["frame_cache"] = FrameViewCache.build(cfg.temp_dir, meta, cfg.mps_cache_mb)
+            except OSError as exc:
+                print(f"  Frame cache unavailable ({exc}). Reading source frames directly.")
         if model.foundations.rvm is not None:
             precompute_rvm_to_memmap(
                 model, input_path, meta, rvm_path,
@@ -964,6 +996,9 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 reader.close()
                 del baton
     finally:
+        cache = meta.pop("frame_cache", None)
+        if cache is not None:
+            cache.close()
         for writer in writers.values():
             writer.release()
         safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_rvm_feat.f16")
