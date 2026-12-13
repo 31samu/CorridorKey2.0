@@ -1,5 +1,3 @@
-from types import SimpleNamespace
-
 import pytest
 import torch
 from torch import nn
@@ -24,7 +22,7 @@ def test_mps_preparation_keeps_encoder_and_normalization(bf16):
     assert all(not p.requires_grad for p in model.parameters())
 
 
-def test_cache_reuses_exact_views_in_overlapping_windows(tmp_path, monkeypatch):
+def test_frame_reader_reuses_overlapping_windows(monkeypatch):
     calls = []
     meta = dict(frame_paths=list(range(5)), shape_hw=(3, 4))
 
@@ -34,38 +32,13 @@ def test_cache_reuses_exact_views_in_overlapping_windows(tmp_path, monkeypatch):
         return frame, -frame, -frame
 
     monkeypatch.setattr(video_io, "preprocess_frame_dir_path", decode)
-    cache = video_io.FrameViewCache.build(tmp_path, meta, 1)
-    meta["frame_cache"] = cache
+    reader = video_io.SequentialFrameDirWindowReader("", meta)
     try:
-        chunks = list(video_io.iter_frame_dir_chunks("", meta, chunk_size=2, need_model=False))
-        assert [start for start, _, _ in chunks] == [0, 2, 4]
-        reader = video_io.SequentialFrameDirWindowReader("", meta)
         for start in (0, 1):
             model, display, review = reader.window(start, start + 4)
             assert model.dtype == torch.bfloat16
             assert model[:, 0, 0, 0].tolist() == [i + 0.125 for i in range(start, start + 4)]
             assert torch.equal(display, -model) and torch.equal(review, display)
-        assert sorted(calls) == list(range(5))
+        assert calls == list(range(5))
     finally:
-        cache.close()
-    assert cache.file.closed and not list(tmp_path.iterdir())
-
-
-def test_cache_skips_oversize_or_low_space(tmp_path, monkeypatch):
-    meta = dict(frame_paths=["absent"], shape_hw=(720, 1280))
-    assert video_io.FrameViewCache.build(tmp_path, meta, 1) is None
-    monkeypatch.setattr(video_io.shutil, "disk_usage", lambda _: SimpleNamespace(free=100))
-    assert video_io.FrameViewCache.build(tmp_path, meta, 100) is None
-
-
-def test_decode_error_closes_cache(tmp_path, monkeypatch):
-    handle = video_io.tempfile.TemporaryFile(dir=tmp_path)
-    monkeypatch.setattr(video_io.tempfile, "TemporaryFile", lambda dir: handle)
-
-    def fail(*args, **kwargs):
-        raise ValueError("decode failed")
-
-    monkeypatch.setattr(video_io, "preprocess_frame_dir_path", fail)
-    with pytest.raises(ValueError, match="decode failed"):
-        video_io.FrameViewCache.build(tmp_path, dict(frame_paths=["bad"], shape_hw=(2, 2)), 1)
-    assert handle.closed
+        reader.close()
