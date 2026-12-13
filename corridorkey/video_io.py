@@ -700,18 +700,16 @@ class ThreadedVideoWriter:
             raise self.err
 
 
-class ExrSequenceWriter:
-    """Writes float frames as an OpenEXR image sequence (scene-referred, unclamped).
-
-    Accepts NHWC float32 batches with `channels` channels in BGR(A) order,
-    matching the layout convention of ThreadedVideoWriter/cv2. Values are
-    written as-is: no clamping and no quantization. `dtype` selects the EXR
-    pixel type: "half" (float16, VFX standard) or "float" (full float32).
-    """
+class ImageSequenceWriter:
+    """Write linear BGR(A) or alpha as floating-point EXR or normalized 16-bit PNG."""
 
     def __init__(self, dir_path: str, fps: float, size: tuple[int, int], *,
                  channels: int = 3, dtype: str = "half", maxsize: int = 2,
-                 frame_name: str = "frame"):
+                 frame_name: str = "frame", compression: str = "zip",
+                 file_format: str = "exr"):
+        if file_format not in ("exr", "png") or compression not in ("zip", "none"):
+            raise ValueError("Invalid image sequence format or EXR compression")
+        self.file_format = file_format
         if dtype not in ("half", "float"):
             raise ValueError(f"exr dtype must be 'half' or 'float', got {dtype!r}")
         self.dir_path = str(dir_path)
@@ -721,10 +719,11 @@ class ExrSequenceWriter:
         self.frame_name = frame_name
         exr_type = (cv2.IMWRITE_EXR_TYPE_HALF if dtype == "half"
                     else cv2.IMWRITE_EXR_TYPE_FLOAT)
-        self.clamp_half = dtype == "half"
-        self.imwrite_params = [
+        self.clamp_half = file_format == "exr" and dtype == "half"
+        self.imwrite_params = [cv2.IMWRITE_PNG_COMPRESSION, 1] if file_format == "png" else [
             cv2.IMWRITE_EXR_TYPE, exr_type,
-            cv2.IMWRITE_EXR_COMPRESSION, cv2.IMWRITE_EXR_COMPRESSION_ZIP,
+            cv2.IMWRITE_EXR_COMPRESSION,
+            cv2.IMWRITE_EXR_COMPRESSION_ZIP if compression == "zip" else cv2.IMWRITE_EXR_COMPRESSION_NO,
         ]
         os.makedirs(self.dir_path, exist_ok=True)
         self.frame_idx = 0
@@ -746,15 +745,27 @@ class ExrSequenceWriter:
                     arr = np.clip(arr, -65504.0, 65504.0)
                 for j in range(arr.shape[0]):
                     out_path = os.path.join(
-                        self.dir_path, f"{self.frame_name}_{idx0 + j:06d}.exr")
+                        self.dir_path, f"{self.frame_name}_{idx0 + j:06d}.{self.file_format}")
                     frame = np.ascontiguousarray(arr[j])
                     if frame.shape[-1] == 1:
                         frame = frame[..., 0]
+                    if self.file_format == "png":
+                        frame = np.rint(np.clip(frame, 0, 1) * 65535).astype(np.uint16)
                     if not cv2.imwrite(out_path, frame, self.imwrite_params):
                         raise RuntimeError(f"cv2.imwrite failed: {out_path}")
                 self.q.task_done()
         except Exception as exc:
             self.err = exc
+
+    def _enqueue(self, item):
+        # A failed disk write can leave a full queue with no consumer.
+        while self.err is None:
+            try:
+                self.q.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+        raise self.err
 
     def write_many(self, frames: np.ndarray):
         if self.err is not None:
@@ -766,17 +777,21 @@ class ExrSequenceWriter:
                 f"{self.channels} channels, got {arr.shape}")
         if arr.dtype != np.float32:
             raise ValueError(f"expected float32 frames, got {arr.dtype}")
-        self.q.put((self.frame_idx, arr))
+        self._enqueue((self.frame_idx, arr))
         self.frame_idx += arr.shape[0]
 
     def write(self, frame: np.ndarray):
         self.write_many(frame[None])
 
     def release(self):
-        self.q.put(None)
+        self._enqueue(None)
         self.thread.join()
         if self.err is not None:
             raise self.err
+
+
+# Keep the original public name for callers using EXR defaults.
+ExrSequenceWriter = ImageSequenceWriter
 
 
 def color_chw_to_bgr(x: np.ndarray) -> np.ndarray:

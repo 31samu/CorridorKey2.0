@@ -22,6 +22,10 @@ python infer.py --input ./frames --frame_dir_linear --frame_dir_fps 25 \
 
 Omit both flags to run the original inference path. CUDA ignores these options.
 
+### Blender cache output
+
+Use `--outputs cutout --despill_strength 0` to store foreground RGB and the matte together. With `--output_format exr`, the default compression is ZIP. Add `--exr_compression none` for uncompressed EXR. Alternatively, `--output_format png` produces linear 16-bit PNG and clips values outside 0–1. Load these PNGs as linear data.
+
 ## Upstream README
 
 ## Full macOS support on Apple Silicon

@@ -17,7 +17,7 @@ from .model import CorridorKeyV3
 from .device import area_resize, empty_cache, memory_budget_gb, model_device, synchronize
 from .mps_attention import available as native_attention_available
 from .video_io import (
-    ExrSequenceWriter,
+    ImageSequenceWriter,
     ThreadedVideoWriter,
     WriterConfig,
     apply_linear_adjust,
@@ -129,6 +129,7 @@ class InferenceConfig:
     despill_strength: float = 0.5
     output_format: str = "video"
     exr_dtype: str = "half"
+    exr_compression: str = "zip"
 
 
 # Peak GPU memory in GiB by megapixels of model input, measured at each Hann
@@ -841,18 +842,19 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
         "cutout": "cutout",
     }
     try:
-        use_exr = cfg.output_format == "exr"
-        if cfg.output_format not in ("video", "exr"):
+        use_sequence = cfg.output_format in ("exr", "png")
+        if not use_sequence and cfg.output_format != "video":
             raise ValueError(f"unsupported output format: {cfg.output_format}")
         for name in sorted(cfg.outputs):
             if name not in suffix:
                 raise ValueError(f"unsupported output choice: {name}")
-            if use_exr:
+            if use_sequence:
                 channels = 4 if name == "cutout" else (1 if name == "alpha" else 3)
-                writers[name] = ExrSequenceWriter(
-                    os.path.join(output_dir, f"{clip_name}_{suffix[name]}_exr"),
+                writers[name] = ImageSequenceWriter(
+                    os.path.join(output_dir, f"{clip_name}_{suffix[name]}_{cfg.output_format}"),
                     fps, (W_out, H_out), channels=channels,
-                    dtype=cfg.exr_dtype, frame_name=suffix[name])
+                    dtype=cfg.exr_dtype, frame_name=suffix[name],
+                    compression=cfg.exr_compression, file_format=cfg.output_format)
             else:
                 ext = ".mov" if name == "cutout" else ".mp4"
                 channels = 4 if name == "cutout" else 3
@@ -874,6 +876,7 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 sf.write(f"Outputs: {', '.join(sorted(cfg.outputs))}\n")
                 sf.write(f"Output Format: {cfg.output_format}\n")
                 if cfg.output_format == "exr":
+                    sf.write(f"EXR Compression: {cfg.exr_compression}\n")
                     sf.write(f"EXR Pixel Type: {cfg.exr_dtype}\n")
                 sf.write(f"Hint First Frame: {initial_hint_path}\n")
                 sf.write(f"Hint Video: {hint_video_path}\n")
@@ -949,7 +952,7 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                     logits = model.stage2(rgb_t, baton_t)
                     if isinstance(logits, tuple):
                         logits = logits[0]
-                render_fn = (_render_predictions_exr_torch if use_exr
+                render_fn = (_render_predictions_exr_torch if use_sequence
                              else _render_predictions_torch)
                 rendered = render_fn(meta, cfg.outputs, checker_t, logits[0])
                 for name, frames in rendered.items():
