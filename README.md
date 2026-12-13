@@ -4,13 +4,14 @@
 
 This community fork builds on [jslinker's Mac port](https://github.com/jslinker/CorridorKey2.0/tree/ccb897c703eb272212323f3d45683d577bfb2e84)
 of [CorridorKey 2.0](https://github.com/nikopueringer/CorridorKey2.0).
-The `mps-optimized` branch adds two optional flags to `infer.py` for testing with Blender frame sequences.
+The `mps-optimized` branch adds three optional flags to `infer.py` for testing with Blender frame sequences.
 The original model downloads and [licence](LICENSE) still apply.
 
 | Flag | Effect on Apple Silicon |
 | --- | --- |
 | `--mps_fast_load` | Reuse checkpoint tensors, freeze the model and remove unused MoGe prediction heads. |
 | `--mps_bf16` | Include fast loading and convert linear and convolution parameters to BF16 before inference. Compare the output on your footage before relying on reduced precision. |
+| `--mps_fast_reconstruction` | Includes BF16 inference. Projects Stage 2 features into overlapping patches and combines them in FP32. Rounding can change individual pixels. |
 
 For example, after setup, use a folder of scene-linear EXRs at 25 fps:
 
@@ -20,7 +21,7 @@ python infer.py --input ./frames --frame_dir_linear --frame_dir_fps 25 \
   --mps_bf16
 ```
 
-Omit both flags to run the original inference path. CUDA ignores these options.
+Omit all three flags to run the original inference path. CUDA ignores these options.
 
 ### Blender cache output
 

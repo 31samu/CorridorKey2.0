@@ -14,6 +14,7 @@ import torch.nn.functional as F
 
 from . import color_utils as cu
 from .model import CorridorKeyV3
+from .stage2 import _supports_patch_projection
 from .device import area_resize, empty_cache, memory_budget_gb, model_device, synchronize
 from .mps_attention import available as native_attention_available
 from .video_io import (
@@ -282,7 +283,7 @@ def _prepare_mps_inference(model, *, bf16: bool):
 
 
 def load_model(paths: RuntimePaths, device: str = "cuda", *,
-               mps_fast_load=False, mps_bf16=False) -> CorridorKeyV3:
+               mps_fast_load=False, mps_bf16=False, mps_fast_reconstruction=False) -> CorridorKeyV3:
     paths.validate()
     prepare_runtime_environment(paths)
     ckpt = load_runtime_checkpoint(paths.weights)
@@ -300,6 +301,7 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
     print(f"Loading CorridorKey v2 runtime weights: {paths.weights}")
     model = CorridorKeyV3(**cfg)
     model._runtime_device = torch.device(device)
+    mps_bf16 = mps_bf16 or mps_fast_reconstruction
     optimize = model._runtime_device.type == "mps" and (mps_fast_load or mps_bf16)
     # Adopt checkpoint tensors directly instead of copying each into a fresh buffer.
     missing, unexpected = model.load_state_dict(ckpt["state_dict"], strict=False, assign=optimize)
@@ -314,6 +316,12 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
     del ckpt
     if optimize:
         _prepare_mps_inference(model, bf16=mps_bf16)
+        if mps_fast_reconstruction:
+            model.stage2.fast_reconstruction = _supports_patch_projection(model.stage2.depatchify)
+            if model.stage2.fast_reconstruction:
+                print("  Fast MPS reconstruction enabled", flush=True)
+            else:
+                print("  Unsupported output head, using standard reconstruction", flush=True)
     return model
 
 

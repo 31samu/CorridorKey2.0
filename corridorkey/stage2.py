@@ -285,6 +285,44 @@ class Stage2Refine4Head(nn.Module):
         return F.pixel_shuffle(self.out(x), 4)
 
 
+def _supports_patch_projection(head: Depatchify) -> bool:
+    conv = head.deconv
+    return (head.fourier is None and isinstance(conv, nn.ConvTranspose2d)
+            and conv.kernel_size == (32, 32) and conv.stride == (16, 16)
+            and conv.padding == (8, 8) and conv.output_padding == (0, 0)
+            and conv.dilation == (1, 1) and conv.groups == 1
+            and conv.out_channels == 4 and conv.bias is not None)
+
+
+def _project_patches(tokens: torch.Tensor, conv: nn.ConvTranspose2d,
+                     max_tokens: int = 4096) -> torch.Tensor:
+    """Apply the overlapping Stage 2 output head to NHWC tokens, one frame at a time."""
+    batch, rows, cols, _ = tokens.shape
+    height, width = rows * 16, cols * 16
+    # Each token writes four 16x16 quadrants. Limit the FP32 projection to
+    # about 64 MiB per band, independently of frame height and batch size.
+    band_rows = max(1, max_tokens // cols)
+    weight = conv.weight.flatten(1).float()
+    result = tokens.new_empty((batch, 4, height, width), dtype=torch.bfloat16)
+    for index, frame in enumerate(tokens):
+        canvas = frame.new_zeros((4, height + 16, width + 16), dtype=torch.float32)
+        for start in range(0, rows, band_rows):
+            band = frame[start:start + band_rows]
+            h = band.shape[0]
+            patches = band.bfloat16().float() @ weight
+            patches = patches.view(h, cols, 4, 2, 16, 2, 16)
+            for dy in range(2):
+                for dx in range(2):
+                    tile = patches[:, :, :, dy, :, dx, :].permute(2, 0, 3, 1, 4)
+                    y, x = (start + dy) * 16, dx * 16
+                    canvas[:, y:y + h * 16, x:x + width].add_(tile.reshape(4, h * 16, width))
+            del patches, tile
+        # MPS rounds the convolution to BF16 before adding its bias.
+        result[index] = canvas[:, 8:-8, 8:-8].bfloat16() + conv.bias[:, None, None]
+        del canvas
+    return result
+
+
 class Stage2(nn.Module):
     def __init__(
         self,
@@ -345,6 +383,7 @@ class Stage2(nn.Module):
         self.gradient_checkpoint = gradient_checkpoint
         self.enable_mae_mask_tokens = bool(enable_mae_mask_tokens)
         self.use_patch_2 = not self.enable_mae_mask_tokens
+        self.fast_reconstruction = False
         self.refine4_enabled = int(refine4_blocks) > 0
         qkv_plan = _stage2_qkv_kernels(
             num_blocks,
@@ -525,7 +564,13 @@ class Stage2(nn.Module):
         # FG rows are the exact inverse of patch_1 at init; alpha rows and
         # baton columns are zero.
         feat_ch_first = x.permute(0, 3, 1, 2).contiguous()     # (BT, d, H/16, W/16)
-        out_raw = self.depatchify(feat_ch_first)               # (BT, 4, H, W)
+        if (self.fast_reconstruction and x.device.type == "mps"
+                and not self.training and not torch.is_grad_enabled()
+                and torch.is_autocast_enabled("mps") and torch.get_autocast_dtype("mps") == torch.bfloat16):
+            with torch.autocast("mps", enabled=False):
+                out_raw = _project_patches(x, self.depatchify.deconv)
+        else:
+            out_raw = self.depatchify(feat_ch_first)
         if self.refine4 is not None:
             refined = out_raw + self.refine4(rgb_flat, feat_ch_first)
             return refined.reshape(B, T, 4, H, W), out_raw.reshape(B, T, 4, H, W)
