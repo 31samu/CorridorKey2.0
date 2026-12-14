@@ -76,3 +76,26 @@ def test_runtime_configures_spatial_batches_only_on_metal(device):
     else:
         assert not hasattr(module.swin, 'inference_window_batch')
         assert not hasattr(module.cswin, 'inference_strip_batch')
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Apple GPU required")
+def test_mps_region_cache_reuses_only_indices():
+    from corridorkey.blocks import _mps_region_index, _sdpa_with_region_groups
+
+    _mps_region_index.cache_clear()
+    torch.manual_seed(4)
+    q, k, v = torch.randn(3, 4, 2, 8, 16, device="mps")
+    # Two images, each with a complete window and one split into two regions.
+    groups = (2, (0,), (((0, 1, 2, 3), (1,)), ((4, 5, 6, 7), (1,))))
+    expected = _sdpa_with_region_groups(q, k, -v, *groups)
+    with torch.inference_mode():
+        complete = _sdpa_with_region_groups(q, k, v, 2, (0, 1), ())
+        torch.testing.assert_close(complete, torch.nn.functional.scaled_dot_product_attention(q, k, v))
+        assert not _mps_region_index.cache_info().currsize
+        _sdpa_with_region_groups(q, k, v, *groups)
+        first = _mps_region_index.cache_info()
+        result = _sdpa_with_region_groups(q, k, -v, *groups)
+        second = _mps_region_index.cache_info()
+    assert first.misses == second.misses > 0
+    assert second.hits > first.hits
+    torch.testing.assert_close(result, expected)

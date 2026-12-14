@@ -869,6 +869,12 @@ def _shifted_region_groups_3d_cached(
     )
 
 
+@lru_cache(maxsize=256)
+def _mps_region_index(indices: tuple[int, ...], device: torch.device) -> torch.Tensor:
+    """Reuse immutable window and token indices across blocks and frames."""
+    return torch.tensor(indices, device=device, dtype=torch.long)
+
+
 def _sdpa_with_region_groups(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -886,8 +892,18 @@ def _sdpa_with_region_groups(
             f"window batch {q.shape[0]}")
     batch_windows = q.shape[0] // num_windows
 
+    cache_indices = q.device.type == "mps" and not torch.is_grad_enabled()
+    if cache_indices and not groups and len(full_idx) == num_windows:
+        # A chunk entirely inside the image needs no gathering or scattering.
+        return F.scaled_dot_product_attention(q, k, v)
+
+    def index_tensor(indices: tuple[int, ...]) -> torch.Tensor:
+        if cache_indices:
+            return _mps_region_index(indices, q.device)
+        return torch.tensor(indices, device=q.device, dtype=torch.long)
+
     def _batched_windows(base: tuple[int, ...]) -> torch.Tensor:
-        idx = torch.tensor(base, device=q.device, dtype=torch.long)
+        idx = index_tensor(base)
         if batch_windows == 1 or idx.numel() == 0:
             return idx
         offsets = torch.arange(
@@ -914,7 +930,7 @@ def _sdpa_with_region_groups(
     out_nlhd = out.permute(0, 2, 1, 3)
     for token_tuple, win_tuple in groups:
         win_idx = _batched_windows(win_tuple)
-        token_idx = torch.tensor(token_tuple, device=q.device, dtype=torch.long)
+        token_idx = index_tensor(token_tuple)
         attn = F.scaled_dot_product_attention(
             q.index_select(0, win_idx).index_select(2, token_idx),
             k.index_select(0, win_idx).index_select(2, token_idx),

@@ -21,7 +21,14 @@ python infer.py --input ./frames --frame_dir_linear --frame_dir_fps 25 \
   --mps_bf16
 ```
 
-Omit all three flags to run the original inference path. CUDA ignores these options.
+MPS inference caches up to 256 index tensors for shifted attention windows.
+This cache contains only integer positions. Complete windows skip the gather and scatter steps.
+With `--mps_bf16`, large Stage 1 and Stage 2 linear layers keep BF16 weights and round
+inputs and outputs to BF16, but perform the matrix calculation in FP32.
+The original linear path handles small inputs and projections where either FP32
+activation would exceed 128 MiB.
+
+Omit all three flags to keep the original parameter precision. CUDA ignores these options.
 
 ### Blender cache output
 
