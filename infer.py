@@ -53,6 +53,10 @@ def main():
     ap.add_argument("--weights", default=None,
                     help="Runtime checkpoint (.safetensors or legacy .pt). "
                          "Defaults to weights/corridorkey_v2.safetensors.")
+    ap.add_argument("--mps_fast_load", action="store_true",
+                    help="Reuse checkpoint storage and omit unused MoGe heads on MPS.")
+    ap.add_argument("--mps_bf16", action="store_true",
+                    help="Also preconvert MPS linear and convolution weights to BF16. Includes fast loading.")
     ap.add_argument("--hint_first_frame", default=None,
                     help="Optional matte image/dir; first frame only.")
     ap.add_argument("--hint_video", default=None,
@@ -168,7 +172,8 @@ def main():
         output_format=args.output_format,
         exr_dtype=args.exr_dtype,
     )
-    model = load_model(paths, device=device)
+    model = load_model(paths, device=device, mps_fast_load=args.mps_fast_load,
+                       mps_bf16=args.mps_bf16)
     run_inference(
         model,
         args.input,

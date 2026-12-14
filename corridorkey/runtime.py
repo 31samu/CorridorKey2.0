@@ -261,7 +261,58 @@ def load_runtime_checkpoint(path: Path) -> dict:
     return torch.load(path, map_location="cpu", weights_only=False, mmap=True)
 
 
-def load_model(paths: RuntimePaths, device: str = "cuda") -> CorridorKeyV3:
+class _MPSLinear(torch.nn.Linear):
+    """Keep BF16 storage and rounding, using FP32 for large MPS projections."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        tokens = x.numel() // self.in_features
+        # Avoid conversion overhead on small inputs. Fall back for large
+        # canvases so neither FP32 activation exceeds 128 MiB.
+        if (x.device.type != "mps" or self.training or torch.is_grad_enabled()
+                or not torch.is_autocast_enabled("mps")
+                or torch.get_autocast_dtype("mps") != torch.bfloat16
+                or tokens < 512 or tokens * max(self.in_features, self.out_features) > 2**25):
+            return super().forward(x)
+        with torch.autocast("mps", enabled=False):
+            bias = self.bias.float() if self.bias is not None else None
+            return F.linear(x.bfloat16().float(), self.weight.float(), bias).bfloat16()
+
+
+def _prepare_mps_projections(stage: torch.nn.Module) -> None:
+    for parent in stage.modules():
+        for name, layer in parent.named_children():
+            if type(layer) is not torch.nn.Linear or layer.weight.numel() < 500_000:
+                continue
+            # Reuse the loaded parameters without allocating another weight matrix.
+            proj = _MPSLinear(layer.in_features, layer.out_features,
+                              bias=layer.bias is not None, device="meta")
+            proj.weight, proj.bias = layer.weight, layer.bias
+            setattr(parent, name, proj.train(layer.training))
+
+
+def _prepare_mps_inference(model, *, bf16: bool):
+    model.requires_grad_(False)
+    # FrozenFoundations calls only the MoGe encoder. Avoid moving the
+    # depth/normal prediction heads to unified GPU memory on each clip.
+    moge = model.foundations.moge
+    for name in ("neck", "points_head", "normal_head", "mask_head", "scale_head"):
+        if isinstance(getattr(moge, name, None), torch.nn.Module):
+            setattr(moge, name, None)
+    if bf16:
+        # Keep normalization, positional data and other parameters in FP32.
+        for module in model.modules():
+            if isinstance(module, (torch.nn.Linear, torch.nn.Conv1d, torch.nn.Conv2d,
+                                   torch.nn.Conv3d, torch.nn.ConvTranspose1d,
+                                   torch.nn.ConvTranspose2d, torch.nn.ConvTranspose3d)):
+                for param in module.parameters(recurse=False):
+                    if param.dtype == torch.float32:
+                        param.data = param.detach().bfloat16()
+        _prepare_mps_projections(model.stage1)
+        _prepare_mps_projections(model.stage2)
+
+
+def load_model(paths: RuntimePaths, device: str = "cuda", *,
+               mps_fast_load=False, mps_bf16=False) -> CorridorKeyV3:
     paths.validate()
     prepare_runtime_environment(paths)
     ckpt = load_runtime_checkpoint(paths.weights)
@@ -279,7 +330,9 @@ def load_model(paths: RuntimePaths, device: str = "cuda") -> CorridorKeyV3:
     print(f"Loading CorridorKey v2 runtime weights: {paths.weights}")
     model = CorridorKeyV3(**cfg)
     model._runtime_device = torch.device(device)
-    missing, unexpected = model.load_state_dict(ckpt["state_dict"], strict=False)
+    optimize = model._runtime_device.type == "mps" and (mps_fast_load or mps_bf16)
+    # Adopt checkpoint tensors directly instead of copying each into a fresh buffer.
+    missing, unexpected = model.load_state_dict(ckpt["state_dict"], strict=False, assign=optimize)
     train_missing = [k for k in missing if not k.startswith("foundations.")]
     train_unexpected = [k for k in unexpected if not k.startswith("foundations.")]
     if train_missing or train_unexpected:
@@ -289,6 +342,8 @@ def load_model(paths: RuntimePaths, device: str = "cuda") -> CorridorKeyV3:
     print(f"  loaded weights; omitted frozen foundation tensors={len(missing)}")
     model.eval()
     del ckpt
+    if optimize:
+        _prepare_mps_inference(model, bf16=mps_bf16)
     return model
 
 

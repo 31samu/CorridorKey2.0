@@ -49,6 +49,17 @@ unsupported by Metal's adaptive pooling. The CUDA execution path is unchanged.
 The Mac dependencies select a tested OpenCV decoder to avoid corrupted final
 rows in YUV444 video with the older Apple Silicon wheel.
 
+For faster inference on Apple Silicon, pass `--mps_bf16` to `infer.py`. This
+loads weights directly from the checkpoint and stores linear and convolution
+parameters in BF16. Large Stage 1 and Stage 2 projections use FP32 arithmetic
+with BF16 inputs and outputs. Check the results on your footage, since reduced
+precision can change individual pixels.
+
+Use `--mps_fast_load` alone to keep the checkpoint precision while reusing its
+storage and omitting unused MoGe heads. Both flags are optional and apply only
+to MPS. Shifted-window attention automatically reuses integer indices on MPS
+during inference.
+
 On macOS 15 or later, optional native MPSGraph attention reduces attention
 memory and improves throughput. With Apple's command-line developer tools
 installed, build it in the same Python environment before running inference:
