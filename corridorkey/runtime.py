@@ -131,6 +131,7 @@ class InferenceConfig:
     output_format: str = "video"
     exr_dtype: str = "half"
     exr_compression: str = "zip"
+    png_rgb_bits: int = 16
 
 
 # Peak GPU memory in GiB by megapixels of model input, measured at each Hann
@@ -899,7 +900,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                     os.path.join(output_dir, f"{clip_name}_{suffix[name]}_{cfg.output_format}"),
                     fps, (W_out, H_out), channels=channels,
                     dtype=cfg.exr_dtype, frame_name=suffix[name],
-                    compression=cfg.exr_compression, file_format=cfg.output_format)
+                    compression=cfg.exr_compression, file_format=cfg.output_format,
+                    png_rgb_bits=cfg.png_rgb_bits)
             else:
                 ext = ".mov" if name == "cutout" else ".mp4"
                 channels = 4 if name == "cutout" else 3
@@ -920,6 +922,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 sf.write(f"FPS: {fps}\n")
                 sf.write(f"Outputs: {', '.join(sorted(cfg.outputs))}\n")
                 sf.write(f"Output Format: {cfg.output_format}\n")
+                if cfg.output_format == "png":
+                    sf.write(f"PNG RGB precision: {cfg.png_rgb_bits} bits\n")
                 if cfg.output_format == "exr":
                     sf.write(f"EXR Compression: {cfg.exr_compression}\n")
                     sf.write(f"EXR Pixel Type: {cfg.exr_dtype}\n")

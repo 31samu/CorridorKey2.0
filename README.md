@@ -32,7 +32,7 @@ Omit all three flags to keep the original parameter precision. CUDA ignores thes
 
 ### Blender cache output
 
-Use `--outputs cutout --despill_strength 0` to store foreground RGB and the matte together. With `--output_format exr`, the default compression is ZIP. Add `--exr_compression none` for uncompressed EXR. Alternatively, `--output_format png` produces linear 16-bit PNG and clips values outside 0–1. Load these PNGs as linear data.
+Use `--outputs cutout --despill_strength 0` to store foreground RGB and the matte together. With `--output_format exr`, the default compression is ZIP. Add `--exr_compression none` for uncompressed EXR. Alternatively, `--output_format png` produces linear 16-bit PNG and clips values outside 0–1. Load these PNGs as linear data. Add `--png_rgb_bits 10` to reduce RGB to 1,024 levels while retaining 16-bit alpha. This can reduce file size but may introduce banding in dark gradients.
 
 ## Upstream README
 

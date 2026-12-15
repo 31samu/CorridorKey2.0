@@ -38,3 +38,25 @@ def test_writer_reports_disk_failure(tmp_path, monkeypatch):
     writer.write(np.zeros((4, 8, 4), dtype=np.float32))
     with pytest.raises(RuntimeError, match="imwrite failed"):
         writer.release()
+
+
+@pytest.mark.parametrize("channels", [1, 3, 4])
+def test_compact_png_precision(tmp_path, channels):
+    ramp = np.linspace(-0.1, 1.1, 8192, dtype=np.float32).reshape(8, 1024, 1)
+    frame = np.repeat(ramp, channels, axis=2)
+    writer = ImageSequenceWriter(tmp_path, 25, (1024, 8), channels=channels,
+                                 file_format="png", png_rgb_bits=10)
+    writer.write(frame)
+    writer.release()
+    data = cv2.imread(str(tmp_path / "frame_000000.png"), cv2.IMREAD_UNCHANGED)
+    assert data.dtype == np.uint16
+    data = data.reshape(frame.shape)
+    clipped = np.clip(ramp[..., 0], 0, 1)
+    if channels >= 3:
+        expected = np.rint(np.rint(clipped * 1023) / 1023 * 65535)
+        assert np.unique(data[..., 0]).size == 1024
+        for channel in range(3):
+            np.testing.assert_array_equal(data[..., channel], expected)
+    if channels in (1, 4):
+        np.testing.assert_array_equal(data[..., -1], np.rint(clipped * 65535))
+    np.testing.assert_array_equal(frame, np.repeat(ramp, channels, axis=2))

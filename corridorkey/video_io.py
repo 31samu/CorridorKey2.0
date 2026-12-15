@@ -706,9 +706,12 @@ class ImageSequenceWriter:
     def __init__(self, dir_path: str, fps: float, size: tuple[int, int], *,
                  channels: int = 3, dtype: str = "half", maxsize: int = 2,
                  frame_name: str = "frame", compression: str = "zip",
-                 file_format: str = "exr"):
+                 file_format: str = "exr", png_rgb_bits: int = 16):
         if file_format not in ("exr", "png") or compression not in ("zip", "none"):
             raise ValueError("Invalid image sequence format or EXR compression")
+        if png_rgb_bits not in (10, 16):
+            raise ValueError("PNG RGB precision must be 10 or 16 bits")
+        self.png_rgb_bits = png_rgb_bits
         self.file_format = file_format
         if dtype not in ("half", "float"):
             raise ValueError(f"exr dtype must be 'half' or 'float', got {dtype!r}")
@@ -750,7 +753,12 @@ class ImageSequenceWriter:
                     if frame.shape[-1] == 1:
                         frame = frame[..., 0]
                     if self.file_format == "png":
-                        frame = np.rint(np.clip(frame, 0, 1) * 65535).astype(np.uint16)
+                        frame = np.clip(frame, 0, 1)
+                        if self.png_rgb_bits == 10 and self.channels >= 3:
+                            # Expand RGB back to the full PNG range. Leave alpha untouched.
+                            rgb = frame[..., :3]
+                            rgb[:] = np.rint(rgb * 1023) / 1023
+                        frame = np.rint(frame * 65535).astype(np.uint16)
                     if not cv2.imwrite(out_path, frame, self.imwrite_params):
                         raise RuntimeError(f"cv2.imwrite failed: {out_path}")
                 self.q.task_done()
