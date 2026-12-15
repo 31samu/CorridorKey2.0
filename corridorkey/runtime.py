@@ -326,14 +326,16 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
     cfg["rvm_ckpt"] = str(paths.rvm_ckpt)
     cfg["foundation_stats_path"] = str(paths.foundation_stats)
     cfg["gradient_checkpoint"] = False
-    cfg["device"] = device
+    mps_bf16 = mps_bf16 or mps_fast_reconstruction
+    optimize = torch.device(device).type == "mps" and (mps_fast_load or mps_bf16)
+    # Convert foundations on CPU before phase 1 transfers them to Metal.
+    cfg["checkpoint_init"] = optimize and mps_bf16
+    cfg["device"] = "cpu" if cfg["checkpoint_init"] else device
     cfg["stage1_recurrent_64_sites"] = ()
 
     print(f"Loading CorridorKey v2 runtime weights: {paths.weights}")
     model = CorridorKeyV3(**cfg)
     model._runtime_device = torch.device(device)
-    mps_bf16 = mps_bf16 or mps_fast_reconstruction
-    optimize = model._runtime_device.type == "mps" and (mps_fast_load or mps_bf16)
     # Adopt checkpoint tensors directly instead of copying each into a fresh buffer.
     missing, unexpected = model.load_state_dict(ckpt["state_dict"], strict=False, assign=optimize)
     train_missing = [k for k in missing if not k.startswith("foundations.")]
@@ -342,6 +344,10 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
         raise RuntimeError(
             "runtime checkpoint did not match model: "
             f"missing={train_missing[:8]} unexpected={train_unexpected[:8]}")
+    if cfg["checkpoint_init"]:
+        for name, tensor in (*model.named_parameters(), *model.named_buffers()):
+            if tensor.is_meta:
+                raise RuntimeError(f"Uninitialized tensor after checkpoint load: {name}")
     print(f"  loaded weights; omitted frozen foundation tensors={len(missing)}")
     model.eval()
     del ckpt

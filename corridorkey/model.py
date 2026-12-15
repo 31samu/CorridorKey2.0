@@ -111,6 +111,7 @@ class CorridorKeyV3(nn.Module):
         rope_jitter_coords: float = None,
         rope_rescale_coords: float = None,
         rope_base: float = 100.0,
+        checkpoint_init: bool = False,
     ):
         super().__init__()
         self.gradient_checkpoint = gradient_checkpoint
@@ -124,9 +125,17 @@ class CorridorKeyV3(nn.Module):
             rvm_variant=rvm_variant,
             rvm_ckpt=rvm_ckpt,
             stats_path=foundation_stats_path,
+            encoder_only=checkpoint_init,
         )
 
-        self.stage1 = Stage1(
+        def build_stage(stage, **kwargs):
+            if not checkpoint_init:
+                return stage(**kwargs)
+            # Runtime assigns all stage parameters directly from the checkpoint.
+            with torch.device("meta"):
+                return stage(**kwargs)
+
+        self.stage1 = build_stage(Stage1,
             d_16=d_16, d_64=d_64,
             cradio_dim=self.foundations.cradio_dim,
             moge_dim=self.foundations.moge_dim,
@@ -159,7 +168,7 @@ class CorridorKeyV3(nn.Module):
             rope_base=rope_base,
         )
 
-        self.stage2 = Stage2(
+        self.stage2 = build_stage(Stage2,
             d=d_stage2, d_baton=d_16,
             num_heads=num_heads_stage2,
             num_blocks=n_blocks_stage2,

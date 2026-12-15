@@ -52,7 +52,8 @@ import torch.nn as nn
 def _compute_periods(dim: int, base: float) -> torch.Tensor:
     """Period lengths in normalized-coord units. Returns (dim//2,) tensor."""
     assert dim % 2 == 0, f"_compute_periods dim={dim} must be even"
-    exps = torch.arange(0, dim // 2, dtype=torch.float32) * 2.0 / dim
+    # Nonpersistent periods are absent from checkpoints, even with meta init.
+    exps = torch.arange(0, dim // 2, dtype=torch.float32, device="cpu") * 2.0 / dim
     return base ** exps  # Range: [1, base^((dim-2)/dim)]
 
 

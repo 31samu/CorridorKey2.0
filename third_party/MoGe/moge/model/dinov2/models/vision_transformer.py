@@ -116,7 +116,8 @@ class DinoVisionTransformer(nn.Module):
         if drop_path_uniform is True:
             dpr = [drop_path_rate] * depth
         else:
-            dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
+            # CorridorKey needs concrete drop rates when constructing on meta.
+            dpr = torch.linspace(0, drop_path_rate, depth, device="cpu").tolist()
 
         if ffn_layer == "mlp":
             logger.info("using MLP layer as FFN")

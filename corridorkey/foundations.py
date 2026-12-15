@@ -26,7 +26,31 @@ import torch.nn as nn
 # ---------------------------------------------------------------------------
 
 
-def build_moge_vitb(device='cuda', checkpoint='Ruicheng/moge-2-vitb-normal'):
+def _load_moge_encoder(checkpoint):
+    from moge.model.modules import DINOv2Encoder
+
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
+    weights = {k: v for k, v in state["model"].items() if k.startswith("encoder.")}
+    model = nn.Module()
+    with torch.device("meta"):
+        model.encoder = DINOv2Encoder(**state["model_config"]["encoder"])
+    # Assignment preserves checkpoint dtype, unlike the full loader's copy.
+    for name, tensor in model.state_dict().items():
+        if weights[name].dtype != tensor.dtype:
+            raise ValueError(f"Unexpected MoGe dtype for {name}")
+    model.load_state_dict(weights, strict=True, assign=True)
+    model.encoder.enable_pytorch_native_sdpa()
+    return model.eval().requires_grad_(False)
+
+
+def build_moge_vitb(device='cuda', checkpoint='Ruicheng/moge-2-vitb-normal', *,
+                    encoder_only=False):
+    if encoder_only:
+        try:
+            return _load_moge_encoder(checkpoint)
+        except (ImportError, AttributeError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+            print(f"Using full MoGe loader: {exc}")
+
     from moge.model.v2 import MoGeModel
     m = MoGeModel.from_pretrained(checkpoint)
     m = m.to(device).eval()
@@ -125,7 +149,7 @@ class FrozenFoundations(nn.Module):
                  moge_checkpoint: str = 'Ruicheng/moge-2-vitb-normal',
                  rvm_variant: str = 'small',
                  rvm_ckpt: str = None,
-                 stats_path: str = None):
+                 stats_path: str = None, encoder_only: bool = False):
         super().__init__()
         self.use_moge = use_moge
         self.use_cradio = use_cradio
@@ -136,7 +160,7 @@ class FrozenFoundations(nn.Module):
 
         self.moge_checkpoint = str(moge_checkpoint) if use_moge else None
         self.moge = (
-            build_moge_vitb(device=device, checkpoint=self.moge_checkpoint)
+            build_moge_vitb(device=device, checkpoint=self.moge_checkpoint, encoder_only=encoder_only)
             if use_moge else None
         )
         self.cradio = build_cradio_so400m(

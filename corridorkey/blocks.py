@@ -3259,7 +3259,8 @@ class Upsample4ICNR(nn.Module):
 
 
 def _build_depatch_fourier_basis(r: int, num_freqs: int) -> torch.Tensor:
-    coords = (torch.arange(r, dtype=torch.float32) + 0.5) / float(r) - 0.5
+    # This nonpersistent buffer needs real values even during meta init.
+    coords = (torch.arange(r, dtype=torch.float32, device="cpu") + 0.5) / float(r) - 0.5
     yy, xx = torch.meshgrid(coords, coords, indexing='ij')
     dirs = ((1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, -1.0))
     freq_vecs = []
