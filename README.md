@@ -7,6 +7,8 @@ of [CorridorKey 2.0](https://github.com/nikopueringer/CorridorKey2.0).
 The `mps-optimized` branch adds four optional flags to `infer.py` for testing with Blender frame sequences.
 The original model downloads and [licence](LICENSE) still apply.
 
+The [Blender extension](https://github.com/31samu/CorridorKey2.0_Blender-Node) adds a CorridorKey node to the compositor.
+
 | Flag | Effect on Apple Silicon |
 | --- | --- |
 | `--mps_fast_load` | Reuse checkpoint tensors, freeze the model and remove unused MoGe prediction heads. |
