@@ -68,7 +68,7 @@ def _make_guarded_init(orig):
 
 @contextmanager
 def skip_param_init():
-    """Skip expensive random parameter initialization on the calling thread.
+    """Skip expensive parameter initialization on the calling thread.
 
     Safe to call while weights are about to be assigned from a checkpoint.
     Preserves non-persistent buffers built with `torch.arange` / `sin` / `cos`.
@@ -93,6 +93,7 @@ def skip_param_init():
                 "kaiming_uniform_", "kaiming_normal_",
                 "xavier_uniform_", "xavier_normal_",
                 "orthogonal_",
+                "zeros_", "ones_", "eye_", "constant_",
             ):
                 orig = getattr(nn.init, name, None)
                 if orig is not None:

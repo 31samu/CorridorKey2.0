@@ -22,6 +22,8 @@ from corridorkey.runtime import (
 from corridorkey.video_io import require_ffmpeg
 from corridorkey.device import configure_auto_memory, select_device
 
+_DEFAULT_LOAD_MODEL = load_model
+
 
 def _parse_outputs(values):
     if not values:
@@ -198,6 +200,8 @@ def main():
         writer_cfg,
         initial_hint_path=args.hint_first_frame,
         hint_video_path=args.hint_video,
+        # Keep stages intact when a wrapper (such as a persistent worker) swaps load_model.
+        release_stages=load_model is _DEFAULT_LOAD_MODEL,
     )
 
 

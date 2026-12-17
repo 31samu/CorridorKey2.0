@@ -11,6 +11,10 @@ else
     PYTHON="python3"
 fi
 
+if [ "$(uname -s)" = "Darwin" ]; then
+    export MallocLargeCache="${MallocLargeCache:-0}"
+fi
+
 "$PYTHON" run_interactive.py "$@"
 
 echo

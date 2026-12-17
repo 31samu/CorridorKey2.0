@@ -108,6 +108,9 @@ def icnr_init_(conv: nn.Conv2d, upscale_factor: int):
     out_ch, in_ch, kh, kw = W.shape
     assert out_ch % r2 == 0, (
         f"icnr_init: out_channels ({out_ch}) must be divisible by r² ({r2}).")
+    from .fast_load import is_skip_init_active
+    if is_skip_init_active():
+        return
     c_out = out_ch // r2
     sub = torch.empty(c_out, in_ch, kh, kw, dtype=W.dtype, device=W.device)
     nn.init.kaiming_uniform_(sub, a=5 ** 0.5)
@@ -130,6 +133,9 @@ def icnr_init_linear_(linear: nn.Linear, upscale_factor: int,
     assert out_dim == out_channels_per_slot * r2, (
         f"icnr_init_linear: out_dim={out_dim} != c·r² = "
         f"{out_channels_per_slot}·{r2}")
+    from .fast_load import is_skip_init_active
+    if is_skip_init_active():
+        return
     sub = torch.empty(out_channels_per_slot, in_dim,
                       dtype=linear.weight.dtype, device=linear.weight.device)
     nn.init.kaiming_uniform_(sub, a=5 ** 0.5)
@@ -523,42 +529,43 @@ class FusionLinSwiglu(nn.Module):
         # Straight linear shortcut — semi-orthogonal VFM projection + zero aux.
         self.linear_shortcut = nn.Linear(in_dim, out_dim, bias=bias)
         from .fast_load import is_skip_init_active
-        with torch.no_grad():
-            self.linear_shortcut.weight.zero_()
-            if vfm_dim > 0 and not is_skip_init_active():
-                if out_dim == vfm_dim:
-                    idx = torch.arange(out_dim)
-                    self.linear_shortcut.weight[idx, idx] = 1.0
-                elif out_dim < vfm_dim:
-                    # Compress: rows are orthonormal, so whitened VFM features
-                    # retain unit variance per output channel.
-                    q, r = torch.linalg.qr(
-                        torch.randn(vfm_dim, out_dim,
-                                    device=self.linear_shortcut.weight.device,
-                                    dtype=torch.float32),
-                        mode='reduced',
-                    )
-                    signs = torch.sign(torch.diagonal(r))
-                    signs = torch.where(signs == 0, torch.ones_like(signs), signs)
-                    proj = (q * signs.view(1, -1)).T
-                    self.linear_shortcut.weight[:, :vfm_dim].copy_(
-                        proj.to(dtype=self.linear_shortcut.weight.dtype))
-                else:
-                    # Expand: columns are orthonormal, so the VFM vector norm is
-                    # preserved while occupying the full output channel space.
-                    q, r = torch.linalg.qr(
-                        torch.randn(out_dim, vfm_dim,
-                                    device=self.linear_shortcut.weight.device,
-                                    dtype=torch.float32),
-                        mode='reduced',
-                    )
-                    signs = torch.sign(torch.diagonal(r))
-                    signs = torch.where(signs == 0, torch.ones_like(signs), signs)
-                    proj = q * signs.view(1, -1)
-                    self.linear_shortcut.weight[:, :vfm_dim].copy_(
-                        proj.to(dtype=self.linear_shortcut.weight.dtype))
-            if self.linear_shortcut.bias is not None:
-                self.linear_shortcut.bias.zero_()
+        if not is_skip_init_active():
+            with torch.no_grad():
+                self.linear_shortcut.weight.zero_()
+                if vfm_dim > 0:
+                    if out_dim == vfm_dim:
+                        idx = torch.arange(out_dim)
+                        self.linear_shortcut.weight[idx, idx] = 1.0
+                    elif out_dim < vfm_dim:
+                        # Compress: rows are orthonormal, so whitened VFM features
+                        # retain unit variance per output channel.
+                        q, r = torch.linalg.qr(
+                            torch.randn(vfm_dim, out_dim,
+                                        device=self.linear_shortcut.weight.device,
+                                        dtype=torch.float32),
+                            mode='reduced',
+                        )
+                        signs = torch.sign(torch.diagonal(r))
+                        signs = torch.where(signs == 0, torch.ones_like(signs), signs)
+                        proj = (q * signs.view(1, -1)).T
+                        self.linear_shortcut.weight[:, :vfm_dim].copy_(
+                            proj.to(dtype=self.linear_shortcut.weight.dtype))
+                    else:
+                        # Expand: columns are orthonormal, so the VFM vector norm is
+                        # preserved while occupying the full output channel space.
+                        q, r = torch.linalg.qr(
+                            torch.randn(out_dim, vfm_dim,
+                                        device=self.linear_shortcut.weight.device,
+                                        dtype=torch.float32),
+                            mode='reduced',
+                        )
+                        signs = torch.sign(torch.diagonal(r))
+                        signs = torch.where(signs == 0, torch.ones_like(signs), signs)
+                        proj = q * signs.view(1, -1)
+                        self.linear_shortcut.weight[:, :vfm_dim].copy_(
+                            proj.to(dtype=self.linear_shortcut.weight.dtype))
+                if self.linear_shortcut.bias is not None:
+                    self.linear_shortcut.bias.zero_()
 
         # SwiGLU path — own pre-norm; zero-init on down so contributes 0 at t=0.
         self.norm = RMSNorm(in_dim)

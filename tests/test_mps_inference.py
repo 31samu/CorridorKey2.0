@@ -249,3 +249,78 @@ def test_pack_module_weights_and_swiglu_view_sharing():
         assert mod.mlp._w_gu.device.type == "cpu"
         assert torch.equal(mod.mlp.w_gate.weight, expected_wg)
         assert torch.equal(mod.mlp.w_up.weight, expected_wu)
+
+
+def test_skip_param_init_skips_constant_and_custom_inits(monkeypatch):
+    from corridorkey import blocks
+    from corridorkey.fast_load import skip_param_init
+
+    sentinel = torch.full((4, 4), 7.5)
+    t_zero, t_one, t_eye, t_const = (sentinel.clone() for _ in range(4))
+    conv = nn.Conv2d(1, 4, 1)
+    lin = nn.Linear(4, 4)
+    conv.weight.data.fill_(3.25)
+    lin.weight.data.fill_(2.5)
+    zero_calls = []
+    orig_zero = torch.Tensor.zero_
+
+    def spy_zero(self):
+        zero_calls.append(tuple(self.shape))
+        return orig_zero(self)
+
+    with skip_param_init():
+        nn.init.zeros_(t_zero)
+        nn.init.ones_(t_one)
+        nn.init.eye_(t_eye)
+        nn.init.constant_(t_const, 1.0)
+        blocks.icnr_init_(conv, upscale_factor=2)
+        blocks.icnr_init_linear_(lin, upscale_factor=2, out_channels_per_slot=1)
+        monkeypatch.setattr(torch.Tensor, "zero_", spy_zero)
+        blocks.FusionLinSwiglu(vfm_dim=8, aux_dim=4, out_dim=6, mult=1.0, bias=True)
+        monkeypatch.undo()
+
+    assert torch.equal(t_zero, sentinel)
+    assert torch.equal(t_one, sentinel)
+    assert torch.equal(t_eye, sentinel)
+    assert torch.equal(t_const, sentinel)
+    assert torch.all(conv.weight == 3.25)
+    assert torch.all(lin.weight == 2.5)
+    assert (6, 12) not in zero_calls
+
+    # Restored after exiting the context manager.
+    nn.init.zeros_(t_zero)
+    assert torch.all(t_zero == 0)
+
+
+def test_phase2_setup_release_stages_and_cache_clear(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from corridorkey import device, runtime
+
+    moved = []
+
+    class Mod:
+        def __init__(self, name):
+            self.name = name
+            self.p = nn.Parameter(torch.zeros(1))
+        def parameters(self):
+            return iter([self.p])
+        def to(self, target):
+            moved.append((self.name, torch.device(target).type))
+            return self
+        def cpu(self):
+            return self.to("cpu")
+
+    cleared = []
+    monkeypatch.setattr(runtime, "_clear_mps_index_caches", lambda: cleared.append(True))
+    monkeypatch.setattr(runtime, "empty_cache", Mock())
+    monkeypatch.setattr(runtime, "synchronize", Mock())
+
+    model = SimpleNamespace(_runtime_device=torch.device("mps"),
+                            foundations=Mod("f"), stage1=Mod("s1"), stage2=Mod("s2"))
+    runtime._phase2_setup(model, release_stages=True)
+    assert model.foundations is None and model.stage1 is None
+    assert moved == [("s2", "mps")]
+    assert cleared == [True]
+    del model._runtime_device
+    assert device.model_device(model).type == "cpu"

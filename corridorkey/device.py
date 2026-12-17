@@ -16,10 +16,14 @@ def select_device() -> torch.device:
 
 
 def model_device(model) -> torch.device:
-    # Modules move to CPU between phases, so retain the execution device.
+    # Modules move to CPU between phases (or are released in one-shot runs).
     if hasattr(model, "_runtime_device"):
         return torch.device(model._runtime_device)
-    return next(model.foundations.parameters()).device
+    for name in ("foundations", "stage1", "stage2"):
+        sub = getattr(model, name, None)
+        if sub is not None:
+            return next(sub.parameters()).device
+    return next(model.parameters()).device
 
 
 def configure_auto_memory(device) -> None:

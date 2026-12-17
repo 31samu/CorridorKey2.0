@@ -772,10 +772,25 @@ def _phase1_setup(model, *, stage1_on_gpu: bool = True):
     empty_cache(device)
 
 
-def _phase2_setup(model):
+def _clear_mps_index_caches() -> None:
+    # Drop cached MPS window/region index tensors across stage boundaries so
+    # tiny tensors cannot pin otherwise empty Metal heaps during empty_cache().
+    from .blocks import _mps_region_index
+    from .mps_kernels import _region_buckets
+    _mps_region_index.cache_clear()
+    _region_buckets.cache_clear()
+
+
+def _phase2_setup(model, *, release_stages: bool = False):
     device = model_device(model)
-    move_packed(model.foundations, "cpu")
-    move_packed(model.stage1, "cpu")
+    if release_stages:
+        model.foundations = None
+        model.stage1 = None
+    else:
+        move_packed(model.foundations, "cpu")
+        move_packed(model.stage1, "cpu")
+    if device.type == "mps":
+        _clear_mps_index_caches()
     empty_cache(device)
     move_packed(model.stage2, device)
     synchronize(device)
@@ -792,7 +807,8 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                        carry_hint_from_aux: bool,
                        carry_hint_quality: float,
                        on_baton_frames,
-                       cached_model_frames: list | None = None):
+                       cached_model_frames: list | None = None,
+                       rvm_dim: int | None = None):
     device = next(model.stage1.parameters()).device
     T_all = int(meta["num_frames"])
     H, W = meta["shape_hw"]
@@ -811,7 +827,7 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
 
     rvm_map = None
     if rvm_path is not None:
-        D = model.foundations.rvm.embed_dim
+        D = rvm_dim if rvm_dim is not None else model.foundations.rvm.embed_dim
         rvm_map = np.memmap(rvm_path, dtype=np.float16, mode="r",
                             shape=(T_all, D, H // 64, W // 64))
     cradio_map = moge_map = None
@@ -1117,7 +1133,7 @@ def _render_predictions_torch(meta: dict, outputs: set[str],
 
 def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                   writer_cfg: WriterConfig, *, initial_hint_path: str | None,
-                  hint_video_path: str | None):
+                  hint_video_path: str | None, release_stages: bool = False):
     device = model_device(model)
     input_path = str(input_path)
     output_dir = str(output_dir)
@@ -1238,7 +1254,9 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             Path(str(foundation_prefix) + "_moge.f32"),
         ):
             safe_remove(p)
+        rvm_dim = None
         if model.foundations.rvm is not None:
+            rvm_dim = model.foundations.rvm.embed_dim
             precompute_rvm_to_memmap(
                 model, input_path, meta, rvm_path,
                 chunk=max(1, min(int(cfg.hann_chunk), 8)),
@@ -1256,12 +1274,16 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 model, input_path, meta, foundation_prefix,
                 chunk=foundation_chunk,
                 reader_kind=reader_kind)
-            move_packed(model.foundations, "cpu")
+            if release_stages:
+                model.foundations = None
+            else:
+                move_packed(model.foundations, "cpu")
             ensure_stages_ready(model)
             configure_low_vram_inference(model, cfg)
             move_packed(model.stage2, "cpu")
-            move_packed(model.stage1, device)
+            # Release foundation device buffers before uploading stage 1.
             empty_cache(device)
+            move_packed(model.stage1, device)
         else:
             ensure_stages_ready(model)
             move_packed(model.stage2, device)
@@ -1316,13 +1338,15 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             carry_hint_from_aux=cfg.carry_hint,
             carry_hint_quality=cfg.carry_hint_quality,
             on_baton_frames=None if cfg.low_vram else write_prediction_batches,
-            cached_model_frames=cached_model_frames)
+            cached_model_frames=cached_model_frames,
+            rvm_dim=rvm_dim)
 
         if cfg.low_vram:
-            _phase2_setup(model)
+            d_16 = model.stage1.d_16
+            _phase2_setup(model, release_stages=release_stages)
             baton = np.memmap(
                 baton_path, dtype=np.float16, mode="r",
-                shape=(T_all, model.stage1.d_16, H // 16, W // 16))
+                shape=(T_all, d_16, H // 16, W // 16))
             use_cached = cached_model_frames is not None and all(f is not None for f in cached_model_frames)
             reader = None if use_cached else reader_cls(input_path, meta)
             try:
@@ -1356,6 +1380,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
         safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_baton.f16")
         safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_foundation_cradio.f32")
         safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_foundation_moge.f32")
+        if device.type == "mps":
+            _clear_mps_index_caches()
         empty_cache(device)
     print(f"  wrote {len(writers)} output video(s) for {clip_name} "
           f"({T_all} frames @ {W_out}x{H_out})")
