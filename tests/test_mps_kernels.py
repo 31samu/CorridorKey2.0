@@ -170,3 +170,22 @@ def test_async_mps_attention_matches_reference():
     assert actual is not None
     assert mps_attention.is_async()
     torch.testing.assert_close(actual.float(), expected, atol=2e-3, rtol=2e-3)
+
+
+def test_full_spatial_keeps_query_chunk_without_native_attention(monkeypatch):
+    monkeypatch.setenv("CORRIDORKEY_MPS_NATIVE_ATTENTION", "0")
+    attn = blocks.FullSpatialAttention2D(32, 4).eval().to("mps", dtype=torch.float16)
+    attn.inference_query_chunk_tokens = 8
+    attn.inference_max_attn_elems = 10_000_000
+    seen_q_lens = []
+    orig_sdpa = F.scaled_dot_product_attention
+
+    def record(q, k, v, *args, **kwargs):
+        seen_q_lens.append(q.shape[2])
+        return orig_sdpa(q, k, v, *args, **kwargs)
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", record)
+    x = torch.randn(1, 1, 4, 4, 32, device="mps", dtype=torch.float16)
+    with torch.inference_mode():
+        attn(x)
+    assert seen_q_lens == [8, 8]

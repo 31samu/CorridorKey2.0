@@ -31,6 +31,19 @@ activation would exceed 128 MiB.
 
 Omit these flags to keep the original parameter precision. CUDA ignores these options.
 
+### Performance overview
+
+Single 16-frame 720p run (1280x768 padded) on a 16 GB Apple M1 Pro with PyTorch 2.9.1, Single Frame (`--hann_chunk 1 --hann_stride 1`), `--low_vram` Larger Batches (`query_chunk=512`, `swin_window_batch=4`, `mlp_chunk_tokens=16384`), `--mps_fast_reconstruction`, and ZIP half-float RGBA EXR output. Warm times reuse the already-loaded model after returning it to CPU between runs.
+
+| Configuration | Cold total | Warm (16 frames) | Warm / frame | Peak memory |
+| --- | ---: | ---: | ---: | ---: |
+| Previous BF16 (`35f9f36`), no native | 45.70 s | 37.59 s | 2.35 s | 4.54 GiB |
+| `--mps_bf16`, no native | 40.52 s | 31.14 s | 1.95 s | 5.54 GiB |
+| `--mps_fp16`, no native | 35.63 s | 24.74 s | 1.55 s | 5.73 GiB |
+| `--mps_fp16`, async native `MPSGraph` | 29.40 s | 20.70 s | 1.29 s | 4.87 GiB |
+
+Against an FP32 reference on four clips (including vertical video and 4x linear gain HDR), `--mps_fp16` with native `MPSGraph` attention stayed closer to FP32 than `--mps_bf16` (peak alpha error 0.005 to 0.039 vs 0.021 to 0.204, with no NaN or Inf values). Results are from one M1 Pro; other Apple Silicon chips and CUDA were not measured.
+
 ### Blender cache output
 
 Use `--outputs cutout --despill_strength 0` to store foreground RGB and the matte together. With `--output_format exr`, the default compression is ZIP. Add `--exr_compression none` for uncompressed EXR. Alternatively, `--output_format png` produces linear 16-bit PNG and clips values outside 0–1. Load these PNGs as linear data. Add `--png_rgb_bits 10` to reduce RGB to 1,024 levels while retaining 16-bit alpha. This can reduce file size but may introduce banding in dark gradients.

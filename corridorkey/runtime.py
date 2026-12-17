@@ -416,10 +416,10 @@ def configure_low_vram_inference(model, cfg: InferenceConfig):
     mps_optimized = spatial_batches and bool(getattr(model, "_mps_optimized", False))
     if spatial_batches and native_attention_available():
         print("  Native MPSGraph attention enabled for Metal layers", flush=True)
-    # Allow optimized MPS runs to widen tiny window/strip/query chunks while
-    # keeping PyTorch SDPA's materialized attention matrix bounded (64M elems =
-    # 128 MiB in FP16/BF16, safe at 4K). Native MPSGraph SDPA gets 4x because
-    # it fuses softmax without materializing the full N x N matrix.
+    # Allow optimized MPS runs to widen tiny Swin/CSwin window and strip chunks
+    # while keeping PyTorch SDPA bounded (64M elems = 128 MiB in FP16/BF16).
+    # Full-spatial query chunks are only widened when fused MPSGraph SDPA is
+    # active (4x budget) so runs without Xcode avoid memory spikes.
     max_attn_elems = 67_108_864 if mps_optimized else 0
     for module in model.modules():
         name = module.__class__.__name__

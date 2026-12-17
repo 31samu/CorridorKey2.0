@@ -2602,9 +2602,12 @@ class FullSpatialAttention2D(nn.Module):
             max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
             if max_elems > 0:
                 from .mps_attention import available as native_available
-                budget = max_elems * 4 if native_available() else max_elems
-                query_chunk = _resolve_mps_attn_batch(
-                    query_chunk, N, BT * self.num_heads * N, budget)
+                # Only widen full-spatial chunks when fused MPSGraph SDPA is
+                # available; PyTorch's unfused fallback materializes the full
+                # query x key matrix and spikes memory if widened.
+                if native_available():
+                    query_chunk = _resolve_mps_attn_batch(
+                        query_chunk, N, BT * self.num_heads * N, max_elems * 4)
         native_attention = None
         if query_chunk > 0 and not self.training and N > query_chunk and x.device.type == 'mps':
             from .mps_attention import prepare
