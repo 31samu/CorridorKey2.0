@@ -1,4 +1,4 @@
-"""Build optional native attention with Xcode; no model conversion is required."""
+"""Build optional native attention with Apple's Command Line Tools; no model conversion is required."""
 from pathlib import Path
 import platform
 import subprocess
