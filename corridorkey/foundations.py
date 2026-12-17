@@ -12,6 +12,7 @@ Stats are precomputed and shipped alongside the model weights.
 """
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -19,6 +20,9 @@ import types
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+
+from .fast_load import load_safetensors_streaming, skip_param_init
 
 
 # ---------------------------------------------------------------------------
@@ -32,7 +36,9 @@ def _load_moge_encoder(checkpoint):
     state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
     weights = {k: v for k, v in state["model"].items() if k.startswith("encoder.")}
     model = nn.Module()
-    with torch.device("meta"):
+    # Skip random init on CPU rather than using torch.device("meta"), which
+    # triggers lazy sympy/torch._dynamo/torch.onnx imports in PyTorch 2.9.
+    with skip_param_init():
         model.encoder = DINOv2Encoder(**state["model_config"]["encoder"])
     # Assignment preserves checkpoint dtype, unlike the full loader's copy.
     for name, tensor in model.state_dict().items():
@@ -106,7 +112,224 @@ def _load_local_cradio_so400m(repo_path: Path):
     )
 
 
-def build_cradio_so400m(repo: str = 'nvidia/C-RADIOv4-SO400M', device='cuda'):
+class _FastInputConditioner(nn.Module):
+    def __init__(self, dtype: torch.dtype = torch.float32):
+        super().__init__()
+        self.dtype = dtype
+        self.register_buffer("norm_mean", torch.empty(3, 1, 1))
+        self.register_buffer("norm_std", torch.empty(3, 1, 1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = (x - self.norm_mean) / self.norm_std
+        return y.to(self.dtype) if self.dtype is not None else y
+
+
+class _FastClsToken(nn.Module):
+    def __init__(self, embed_dim: int, num_tokens: int, num_registers: int):
+        super().__init__()
+        self.num_tokens = num_tokens
+        self.num_registers = num_registers
+        self.token = nn.Parameter(torch.empty(num_tokens + num_registers, embed_dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        tok = self.token.unsqueeze(0).expand(x.shape[0], -1, -1)
+        return torch.cat((tok, x), dim=1)
+
+
+class _FastViTPatchGenerator(nn.Module):
+    def __init__(self, patch_size: int, embed_dim: int, max_size: int,
+                 num_cls_tokens: int, num_registers: int):
+        super().__init__()
+        self.patch_size = patch_size
+        self.num_rows = max_size // patch_size
+        self.num_cols = max_size // patch_size
+        self.num_cls_tokens = num_cls_tokens
+        self.num_skip = num_cls_tokens + num_registers
+        self.embedder = nn.Linear(3 * patch_size * patch_size, embed_dim, bias=False)
+        self.pos_embed = nn.Parameter(torch.empty(1, self.num_rows * self.num_cols, embed_dim))
+        self.cls_token = _FastClsToken(embed_dim, num_cls_tokens, num_registers)
+
+    def _get_pos_embeddings(self, py: int, px: int) -> torch.Tensor:
+        if self.num_rows == py and self.num_cols == px:
+            return self.pos_embed
+        pos = self.pos_embed.reshape(1, self.num_rows, self.num_cols, -1).permute(0, 3, 1, 2)
+        max_dim = max(py, px)
+        pos = F.interpolate(
+            pos.float(), size=(max_dim, max_dim), align_corners=False, mode="bilinear",
+        ).to(pos.dtype)
+        if py < pos.shape[-2]:
+            pos = pos[..., :py, :]
+        if px < pos.shape[-1]:
+            pos = pos[..., :, :px]
+        if pos.shape[-2:] != (py, px):
+            pos = F.interpolate(
+                pos.float(), size=(py, px), align_corners=False, mode="bilinear",
+            ).to(pos.dtype)
+        return pos.flatten(2).permute(0, 2, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = x.shape
+        p = self.patch_size
+        py, px = h // p, w // p
+        patches = (
+            x.reshape(b, c, py, p, px, p)
+            .permute(0, 2, 4, 1, 3, 5)
+            .reshape(b, py * px, c * p * p)
+        )
+        patches = self.embedder(patches) + self._get_pos_embeddings(py, px)
+        return self.cls_token(patches)
+
+
+class _FastViTAttention(nn.Module):
+    def __init__(self, embed_dim: int, num_heads: int):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = embed_dim // num_heads
+        self.qkv = nn.Linear(embed_dim, embed_dim * 3, bias=True)
+        self.proj = nn.Linear(embed_dim, embed_dim, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, n, c = x.shape
+        qkv = self.qkv(x).reshape(b, n, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.unbind(0)
+        x = F.scaled_dot_product_attention(q, k, v)
+        return self.proj(x.transpose(1, 2).reshape(b, n, c))
+
+
+class _FastViTMlp(nn.Module):
+    def __init__(self, embed_dim: int, hidden_dim: int):
+        super().__init__()
+        self.fc1 = nn.Linear(embed_dim, hidden_dim, bias=True)
+        self.fc2 = nn.Linear(hidden_dim, embed_dim, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(F.gelu(self.fc1(x)))
+
+
+class _FastViTBlock(nn.Module):
+    def __init__(self, embed_dim: int, num_heads: int, hidden_dim: int):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(embed_dim, eps=1e-6)
+        self.attn = _FastViTAttention(embed_dim, num_heads)
+        self.norm2 = nn.LayerNorm(embed_dim, eps=1e-6)
+        self.mlp = _FastViTMlp(embed_dim, hidden_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x))
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+
+class _FastRADIOModel(nn.Module):
+    """Pure-PyTorch C-RADIOv4-SO400M avoiding timm/torchvision/transformers imports."""
+
+    def __init__(self, *, embed_dim: int = 1152, depth: int = 27, num_heads: int = 16,
+                 hidden_dim: int = 4304, patch_size: int = 16, max_size: int = 2048,
+                 num_cls_tokens: int = 3, num_registers: int = 7,
+                 num_summary: int = 2, dtype: torch.dtype = torch.float32):
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.patch_size = patch_size
+        self.input_conditioner = _FastInputConditioner(dtype=dtype)
+        backbone = nn.Module()
+        backbone.patch_generator = _FastViTPatchGenerator(
+            patch_size, embed_dim, max_size, num_cls_tokens, num_registers)
+        backbone.blocks = nn.ModuleList([
+            _FastViTBlock(embed_dim, num_heads, hidden_dim) for _ in range(depth)
+        ])
+        self.model = backbone
+        self.register_buffer("summary_idxs", torch.empty(num_summary, dtype=torch.int64))
+
+    def forward(self, x: torch.Tensor, feature_fmt: str = "NLC"):
+        x = self.input_conditioner(x)
+        y = self.model.patch_generator(x)
+        for blk in self.model.blocks:
+            y = blk(y)
+        pg = self.model.patch_generator
+        summary = y[:, :pg.num_cls_tokens][:, self.summary_idxs].flatten(1)
+        feat = y[:, pg.num_skip:]
+        if feature_fmt == "NCHW":
+            feat = feat.reshape(
+                feat.shape[0], x.shape[-2] // self.patch_size,
+                x.shape[-1] // self.patch_size, feat.shape[2],
+            ).permute(0, 3, 1, 2)
+        elif feature_fmt != "NLC":
+            raise ValueError(f'Unsupported feature_fmt: {feature_fmt}')
+        return types.SimpleNamespace(summary=summary, features=feat)
+
+
+_CRADIO_LINEAR_SUFFIXES = (
+    ".embedder.weight",
+    ".attn.qkv.weight", ".attn.qkv.bias",
+    ".attn.proj.weight", ".attn.proj.bias",
+    ".mlp.fc1.weight", ".mlp.fc1.bias",
+    ".mlp.fc2.weight", ".mlp.fc2.bias",
+)
+
+
+def _load_fast_cradio_so400m(repo_path: Path, *, bf16: bool = False):
+    """Load C-RADIOv4-SO400M directly from config.json and model.safetensors."""
+    cfg_path = repo_path / "config.json"
+    weights_path = repo_path / "model.safetensors"
+    if not cfg_path.is_file() or not weights_path.is_file():
+        raise FileNotFoundError("Missing C-RADIO config.json or model.safetensors")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    args = cfg.get("args") or {}
+    if (args.get("model") != "vit_so400m_patch16_224"
+            or cfg.get("adaptor_names")
+            or cfg.get("adaptor_configs")
+            or cfg.get("feature_normalizer_config") is not None
+            or cfg.get("inter_feature_normalizer_config") is not None
+            or cfg.get("vitdet_window_size") is not None
+            or cfg.get("patch_size") != 16
+            or args.get("model_norm", False)
+            or args.get("in_chans") not in (None, 3)
+            or args.get("spectral_reparam", False)
+            or args.get("cpe_max_size") is None):
+        raise ValueError("Unsupported C-RADIO snapshot configuration for fast loader")
+
+    max_size = int(round(int(args["cpe_max_size"]) / 16) * 16)
+    teachers = args.get("teachers") or []
+    num_cls = len({t["name"] for t in teachers}) if args.get("cls_token_per_teacher", False) else 1
+    reg_mult = args.get("register_multiple")
+    num_reg = args.get("cpe_num_registers")
+    if not num_reg:
+        num_reg = (int(reg_mult) - (num_cls % int(reg_mult))) if reg_mult else 0
+    num_summary = sum(1 for t in teachers if t.get("use_summary", True))
+    dtype_str = str(args.get("dtype", "float32")).split(".")[-1]
+    input_dtype = getattr(torch, dtype_str, torch.float32)
+
+    with skip_param_init():
+        model = _FastRADIOModel(
+            max_size=max_size, num_cls_tokens=num_cls,
+            num_registers=int(num_reg), num_summary=num_summary,
+            dtype=input_dtype,
+        )
+
+    def target_dtype(key: str, src_dtype: torch.dtype) -> torch.dtype:
+        if bf16 and src_dtype == torch.float32 and key.endswith(_CRADIO_LINEAR_SUFFIXES):
+            return torch.bfloat16
+        return src_dtype
+
+    prepacked: dict[str, list[torch.Tensor]] = {}
+
+    def group_fn(key: str, dst_dtype: torch.dtype, dst_nbytes: int) -> str | None:
+        return "cradio" if dst_nbytes >= 16384 else None
+
+    _, raw = load_safetensors_streaming(
+        weights_path, target_dtype_fn=target_dtype,
+        group_fn=group_fn if bf16 else None, prepacked_out=prepacked, use_nocache=True)
+    prefix = "radio_model."
+    state = {k[len(prefix):] if k.startswith(prefix) else k: v for k, v in raw.items()}
+    del raw
+    model.load_state_dict(state, strict=True, assign=True)
+    if prepacked:
+        model._prepacked_buffers = prepacked.get("cradio", [])
+    return model
+
+
+def build_cradio_so400m(repo: str = 'nvidia/C-RADIOv4-SO400M', device='cuda', *,
+                        fast: bool = False, bf16: bool = False):
     """Build frozen C-RADIOv4-SO400M.
 
     C-RADIO's internal input conditioner expects RGB in [0, 1] unless
@@ -115,13 +338,20 @@ def build_cradio_so400m(repo: str = 'nvidia/C-RADIOv4-SO400M', device='cuda'):
     pipeline.
     """
     repo_path = Path(repo)
-    if repo_path.is_dir():
-        m = _load_local_cradio_so400m(repo_path)
-    else:
-        from transformers import AutoModel
-        m = AutoModel.from_pretrained(
-            repo, trust_remote_code=True, local_files_only=True,
-        )
+    m = None
+    if fast and repo_path.is_dir():
+        try:
+            m = _load_fast_cradio_so400m(repo_path, bf16=bf16)
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+            print(f"Using full C-RADIO loader: {exc}")
+    if m is None:
+        if repo_path.is_dir():
+            m = _load_local_cradio_so400m(repo_path)
+        else:
+            from transformers import AutoModel
+            m = AutoModel.from_pretrained(
+                repo, trust_remote_code=True, local_files_only=True,
+            )
     for p in m.parameters():
         p.requires_grad_(False)
     return m.eval().to(device)
@@ -149,7 +379,8 @@ class FrozenFoundations(nn.Module):
                  moge_checkpoint: str = 'Ruicheng/moge-2-vitb-normal',
                  rvm_variant: str = 'small',
                  rvm_ckpt: str = None,
-                 stats_path: str = None, encoder_only: bool = False):
+                 stats_path: str = None, encoder_only: bool = False,
+                 bf16_weights: bool = False):
         super().__init__()
         self.use_moge = use_moge
         self.use_cradio = use_cradio
@@ -165,14 +396,21 @@ class FrozenFoundations(nn.Module):
         )
         self.cradio = build_cradio_so400m(
             repo=cradio_repo, device=device,
+            fast=encoder_only, bf16=bf16_weights,
         ) if use_cradio else None
 
         # RVM (Recurrent Video MAE from google-deepmind/representations4d).
         # Stateful across frames; input in [0, 1] (no ImageNet norm).
         if self.use_rvm:
             from .rvm import RVMVideoSiamMAE, load_rvm_npz
-            self.rvm = RVMVideoSiamMAE(variant=rvm_variant).to(device)
+            if encoder_only:
+                with skip_param_init():
+                    self.rvm = RVMVideoSiamMAE(variant=rvm_variant)
+            else:
+                self.rvm = RVMVideoSiamMAE(variant=rvm_variant).to(device)
             load_rvm_npz(self.rvm, rvm_ckpt, strict_load=True, verbose=True)
+            if encoder_only and torch.device(device).type != "cpu":
+                self.rvm = self.rvm.to(device)
             for p in self.rvm.parameters():
                 p.requires_grad_(False)
             self.rvm.eval()

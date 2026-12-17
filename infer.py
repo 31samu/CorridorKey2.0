@@ -185,9 +185,11 @@ def main():
         png_rgb_bits=args.png_rgb_bits,
         exr_compression=args.exr_compression,
     )
+    defer = device.type == "mps" and (auto_vram or args.low_vram)
     model = load_model(paths, device=device, mps_fast_load=args.mps_fast_load,
                        mps_bf16=args.mps_bf16, mps_fp16=args.mps_fp16,
-                       mps_fast_reconstruction=args.mps_fast_reconstruction)
+                       mps_fast_reconstruction=args.mps_fast_reconstruction,
+                       defer_stages=defer)
     run_inference(
         model,
         args.input,

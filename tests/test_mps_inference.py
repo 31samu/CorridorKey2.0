@@ -112,8 +112,9 @@ def test_checkpoint_init_assigns_stage_weights_and_rejects_missing(monkeypatch, 
             assert device == "cpu" and encoder_only
 
     def stage(**kwargs):
+        from corridorkey.fast_load import is_skip_init_active
+        assert is_skip_init_active()
         layer = nn.Linear(3, 2)
-        assert layer.weight.is_meta
         return layer
 
     paths = SimpleNamespace(validate=lambda: None, package_root=tmp_path, weights="test",
@@ -162,3 +163,89 @@ def test_moge_encoder_assignment_and_dtype_fallback(monkeypatch, tmp_path):
     torch.save(dict(model_config=config, model=weights), path)
     assert build_moge_vitb("cpu", path, encoder_only=True) is full.return_value
     full.assert_called_once_with(path)
+
+
+def test_streaming_safetensors_and_casting(tmp_path):
+    from safetensors.torch import save_file
+    from corridorkey.fast_load import load_safetensors_streaming
+
+    torch.manual_seed(7)
+    src = {
+        "a_f32": torch.randn(32, 64, dtype=torch.float32),
+        "b_periods_h": torch.randn(16, dtype=torch.float32),
+        "c_big": torch.randn(1024, 512, dtype=torch.float32),  # 2 MB > 1 MB chunk
+        "d_bf16": torch.randn(8, 8, dtype=torch.bfloat16),
+        "e_i64": torch.tensor([0, 1], dtype=torch.int64),
+        "f_empty": torch.empty(0, dtype=torch.float32),
+    }
+    meta_in = {"format": "test", "version": "1"}
+    path = tmp_path / "weights.safetensors"
+    save_file(src, str(path), metadata=meta_in)
+
+    def cast_fn(key, dtype):
+        if dtype == torch.float32 and not key.endswith("periods_h"):
+            return torch.float16
+        return dtype
+
+    meta_out, loaded = load_safetensors_streaming(
+        path, target_dtype_fn=cast_fn, skip_keys={"d_bf16"}, use_nocache=True, chunk_mb=1)
+    assert meta_out == meta_in
+    assert set(loaded.keys()) == set(src.keys()) - {"d_bf16"}
+    assert loaded["a_f32"].dtype == torch.float16 and torch.equal(loaded["a_f32"], src["a_f32"].half())
+    assert loaded["b_periods_h"].dtype == torch.float32 and torch.equal(loaded["b_periods_h"], src["b_periods_h"])
+    assert loaded["c_big"].dtype == torch.float16 and torch.equal(loaded["c_big"], src["c_big"].half())
+    assert loaded["e_i64"].dtype == torch.int64 and torch.equal(loaded["e_i64"], src["e_i64"])
+    assert loaded["f_empty"].numel() == 0 and loaded["f_empty"].dtype == torch.float16
+
+    prepacked = {}
+    _, grouped = load_safetensors_streaming(
+        path, target_dtype_fn=cast_fn, skip_keys={"d_bf16"},
+        group_fn=lambda k, dt, nb: "g" if dt == torch.float16 and nb > 0 else None,
+        prepacked_out=prepacked, use_nocache=True, chunk_mb=1)
+    assert len(prepacked["g"]) == 1
+    assert grouped["a_f32"].untyped_storage().data_ptr() == prepacked["g"][0].untyped_storage().data_ptr()
+    assert grouped["c_big"].untyped_storage().data_ptr() == prepacked["g"][0].untyped_storage().data_ptr()
+    assert torch.equal(grouped["a_f32"], src["a_f32"].half())
+    assert torch.equal(grouped["c_big"], src["c_big"].half())
+
+
+def test_pack_module_weights_and_swiglu_view_sharing():
+    from corridorkey import blocks
+    from corridorkey.fast_load import move_packed, pack_module_weights
+    from corridorkey.runtime import _prepare_mps_stage_buffers
+
+    torch.manual_seed(3)
+    mod = nn.Module()
+    mod.mlp = blocks.SwiGLU(512, mult=2.0).half().eval().requires_grad_(False)
+    mod.proj = nn.Linear(512, 512, bias=True).half().eval().requires_grad_(False)
+    before_keys = set(mod.state_dict().keys())
+    expected_wg = mod.mlp.w_gate.weight.clone()
+    expected_wu = mod.mlp.w_up.weight.clone()
+    expected_proj = mod.proj.weight.clone()
+
+    _prepare_mps_stage_buffers(mod, fuse_swiglu=True)
+    # w_gate and w_up must share storage with _w_gu (no duplicate allocation).
+    assert mod.mlp.w_gate.weight.untyped_storage().data_ptr() == mod.mlp._w_gu.untyped_storage().data_ptr()
+    assert mod.mlp.w_up.weight.untyped_storage().data_ptr() == mod.mlp._w_gu.untyped_storage().data_ptr()
+
+    packed = pack_module_weights(mod, min_bytes=65536)
+    assert packed is not None and len(packed.groups) == 1
+    buf = packed.groups[0].buffer
+    # Unique storage excludes duplicate w_gate/w_up.
+    expected_elems = mod.mlp._w_gu.numel() + mod.mlp.w_down.weight.numel() + mod.proj.weight.numel()
+    assert buf.numel() < expected_elems + 512
+    assert set(mod.state_dict().keys()) == before_keys
+    assert torch.equal(mod.mlp.w_gate.weight, expected_wg)
+    assert torch.equal(mod.mlp.w_up.weight, expected_wu)
+    assert torch.equal(mod.proj.weight, expected_proj)
+    assert mod.mlp.w_gate.weight.untyped_storage().data_ptr() == buf.untyped_storage().data_ptr()
+
+    if torch.backends.mps.is_available():
+        move_packed(mod, "mps")
+        assert mod.mlp._w_gu.device.type == "mps"
+        assert mod.mlp.w_gate.weight.device.type == "mps"
+        assert mod.mlp.w_gate.weight.untyped_storage().data_ptr() == packed.groups[0].buffer.untyped_storage().data_ptr()
+        move_packed(mod, "cpu")
+        assert mod.mlp._w_gu.device.type == "cpu"
+        assert torch.equal(mod.mlp.w_gate.weight, expected_wg)
+        assert torch.equal(mod.mlp.w_up.weight, expected_wu)

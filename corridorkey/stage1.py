@@ -52,6 +52,9 @@ def _init_center_area_downsample_(conv: nn.Conv2d) -> None:
     channel projection is used before the same spatial average.
     """
     out_ch, in_ch, kh, kw = conv.weight.shape
+    from .fast_load import is_skip_init_active
+    if is_skip_init_active():
+        return
     sy, sx = conv.stride
     if kh < sy or kw < sx:
         raise ValueError(

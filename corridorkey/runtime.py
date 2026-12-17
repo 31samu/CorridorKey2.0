@@ -5,15 +5,22 @@ import os
 import sys
 import tempfile
 from contextlib import nullcontext
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+import threading
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
 from . import color_utils as cu
+from .fast_load import (
+    load_safetensors_streaming,
+    move_packed,
+    pack_module_weights,
+    read_safetensors_header,
+)
 from .model import CorridorKeyV3
 from .stage2 import _supports_patch_projection
 from .device import area_resize, empty_cache, memory_budget_gb, model_device, synchronize
@@ -248,19 +255,30 @@ def _resolve_package_path(paths: RuntimePaths, value: str | None) -> str | None:
     return str(p.resolve())
 
 
-def load_runtime_checkpoint(path: Path) -> dict:
+_ROPE_PERIOD_SUFFIXES = (".periods_t", ".periods_h", ".periods_w")
+
+
+def load_runtime_checkpoint(path: Path, *, streaming: bool = False,
+                            target_dtype_fn=None, group_fn=None,
+                            prepacked_out=None) -> dict:
     """Read a runtime checkpoint from .safetensors (preferred) or legacy .pt."""
     path = Path(path)
     if path.suffix == ".safetensors":
-        from safetensors import safe_open
-        from safetensors.torch import load_file
-        with safe_open(str(path), framework="pt") as f:
-            header = f.metadata() or {}
+        if streaming:
+            header, state_dict = load_safetensors_streaming(
+                path, target_dtype_fn=target_dtype_fn,
+                group_fn=group_fn, prepacked_out=prepacked_out, use_nocache=True)
+        else:
+            from safetensors import safe_open
+            from safetensors.torch import load_file
+            with safe_open(str(path), framework="pt") as f:
+                header = f.metadata() or {}
+            state_dict = load_file(str(path), device="cpu")
         return {
             "format": header.get("format"),
             "model_config": json.loads(header.get("model_config", "{}")),
             "metadata": json.loads(header.get("metadata", "{}")),
-            "state_dict": load_file(str(path), device="cpu"),
+            "state_dict": state_dict,
         }
     return torch.load(path, map_location="cpu", weights_only=False, mmap=True)
 
@@ -308,11 +326,18 @@ def _prepare_mps_stage_buffers(stage: torch.nn.Module, *, fuse_swiglu: bool) -> 
             module.register_buffer("_w_packed", wp, persistent=False)
         elif (fuse_swiglu and cls == "SwiGLU" and getattr(module, "dw", None) is None
               and module.w_gate.weight.numel() >= 500_000):
+            hidden = module.w_gate.weight.shape[0]
             w_gu = torch.cat((module.w_gate.weight.detach(), module.w_up.weight.detach()), dim=0).contiguous()
             module.register_buffer("_w_gu", w_gu, persistent=False)
+            # Rebind w_gate/w_up as zero-copy views so duplicate weights are freed
+            # while preserving state_dict keys and CPU fallbacks.
+            module.w_gate.weight = torch.nn.Parameter(w_gu[:hidden], requires_grad=False)
+            module.w_up.weight = torch.nn.Parameter(w_gu[hidden:], requires_grad=False)
             if module.w_gate.bias is not None and module.w_up.bias is not None:
                 b_gu = torch.cat((module.w_gate.bias.detach(), module.w_up.bias.detach()), dim=0).contiguous()
                 module.register_buffer("_b_gu", b_gu, persistent=False)
+                module.w_gate.bias = torch.nn.Parameter(b_gu[:hidden], requires_grad=False)
+                module.w_up.bias = torch.nn.Parameter(b_gu[hidden:], requires_grad=False)
 
 
 def _convert_linear_conv_bf16(root: torch.nn.Module) -> None:
@@ -326,65 +351,236 @@ def _convert_linear_conv_bf16(root: torch.nn.Module) -> None:
                     param.data = param.detach().bfloat16()
 
 
-def _prepare_mps_inference(model, *, bf16: bool, fp16: bool = False):
-    model.requires_grad_(False)
+def _prepare_mps_foundations(foundations, *, bf16: bool, fp16: bool = False):
+    foundations.requires_grad_(False)
     # FrozenFoundations calls only the MoGe encoder. Avoid moving the
     # depth/normal prediction heads to unified GPU memory on each clip.
-    moge = model.foundations.moge
+    moge = foundations.moge
     for name in ("neck", "points_head", "normal_head", "mask_head", "scale_head"):
         if isinstance(getattr(moge, name, None), torch.nn.Module):
             setattr(moge, name, None)
+    if fp16 or bf16:
+        # Keep frozen foundations on the verified BF16-weight path.
+        _convert_linear_conv_bf16(foundations)
+        cradio = getattr(foundations, "cradio", None)
+        prepacked = cradio.__dict__.pop("_prepacked_buffers", None) if cradio is not None else None
+        pack_module_weights(foundations, prepacked=prepacked)
+
+
+def _prepare_mps_stage(stage, *, bf16: bool, fp16: bool = False, prepacked=None):
+    stage.requires_grad_(False)
     if fp16:
-        # Keep frozen foundations on the verified BF16-weight path, and convert
-        # Stage 1 and Stage 2 directly from FP32 checkpoint weights to FP16.
-        _convert_linear_conv_bf16(model.foundations)
-        for stage in (model.stage1, model.stage2):
-            saved_periods = [
-                (module, attr, buf.detach().clone())
-                for module in stage.modules()
-                for attr in ("periods_t", "periods_h", "periods_w")
-                if isinstance((buf := getattr(module, attr, None)), torch.Tensor)
-            ]
-            stage.half()
-            for module, attr, buf in saved_periods:
-                module.register_buffer(attr, buf.float(), persistent=False)
-            _prepare_mps_stage_buffers(stage, fuse_swiglu=True)
+        saved_periods = [
+            (module, attr, buf.detach().clone())
+            for module in stage.modules()
+            for attr in ("periods_t", "periods_h", "periods_w")
+            if isinstance((buf := getattr(module, attr, None)), torch.Tensor)
+        ]
+        stage.half()
+        for module, attr, buf in saved_periods:
+            module.register_buffer(attr, buf.float(), persistent=False)
+        _prepare_mps_stage_buffers(stage, fuse_swiglu=True)
+        pack_module_weights(stage, prepacked=prepacked)
+    elif bf16:
+        _convert_linear_conv_bf16(stage)
+        _prepare_mps_projections(stage)
+        _prepare_mps_stage_buffers(stage, fuse_swiglu=False)
+        pack_module_weights(stage, prepacked=prepacked)
+
+
+def _collect_stage_stream_plan(stage1, stage2, *, fp16: bool, bf16: bool):
+    """Build `(target_dtype_fn, group_fn)` so stages stream straight into flat buffers."""
+    bf16_keys: set[str] = set()
+    if bf16:
+        conv_linear = (
+            torch.nn.Linear, torch.nn.Conv1d, torch.nn.Conv2d, torch.nn.Conv3d,
+            torch.nn.ConvTranspose1d, torch.nn.ConvTranspose2d, torch.nn.ConvTranspose3d,
+        )
+        for prefix, stage in (("stage1", stage1), ("stage2", stage2)):
+            for mname, mod in stage.named_modules():
+                if isinstance(mod, conv_linear):
+                    for pname, _ in mod.named_parameters(recurse=False):
+                        full = f"{prefix}.{mname}.{pname}" if mname else f"{prefix}.{pname}"
+                        bf16_keys.add(full)
+
+    fused_keys: set[str] = set()
+    if fp16:
+        for prefix, stage in (("stage1", stage1), ("stage2", stage2)):
+            for mname, mod in stage.named_modules():
+                if (mod.__class__.__name__ == "SwiGLU"
+                        and getattr(mod, "dw", None) is None
+                        and mod.w_gate.weight.numel() >= 500_000):
+                    base = f"{prefix}.{mname}." if mname else f"{prefix}."
+                    fused_keys.add(base + "w_gate.weight")
+                    fused_keys.add(base + "w_up.weight")
+                    if mod.w_gate.bias is not None and mod.w_up.bias is not None:
+                        fused_keys.add(base + "w_gate.bias")
+                        fused_keys.add(base + "w_up.bias")
+
+    def target_dtype_fn(key: str, src_dtype: torch.dtype) -> torch.dtype:
+        if src_dtype != torch.float32:
+            return src_dtype
+        if fp16:
+            return src_dtype if key.endswith(_ROPE_PERIOD_SUFFIXES) else torch.float16
+        if bf16 and key in bf16_keys:
+            return torch.bfloat16
+        return src_dtype
+
+    def group_fn(key: str, dst_dtype: torch.dtype, dst_nbytes: int) -> str | None:
+        if dst_nbytes < 16384 or key in fused_keys or key.endswith(_ROPE_PERIOD_SUFFIXES):
+            return None
+        if key.startswith("stage1."):
+            return "stage1"
+        if key.startswith("stage2."):
+            return "stage2"
+        return None
+
+    return target_dtype_fn, group_fn
+
+
+def _prepare_mps_inference(model, *, bf16: bool, fp16: bool = False,
+                           prepare_stages: bool = True):
+    _prepare_mps_foundations(model.foundations, bf16=bf16, fp16=fp16)
+    if prepare_stages:
+        _prepare_mps_stage(model.stage1, bf16=bf16, fp16=fp16)
+        _prepare_mps_stage(model.stage2, bf16=bf16, fp16=fp16)
+    if fp16:
         model._mps_stage_dtype = torch.float16
         model._mps_optimized = True
     elif bf16:
-        _convert_linear_conv_bf16(model)
-        _prepare_mps_projections(model.stage1)
-        _prepare_mps_projections(model.stage2)
-        _prepare_mps_stage_buffers(model.stage1, fuse_swiglu=False)
-        _prepare_mps_stage_buffers(model.stage2, fuse_swiglu=False)
         model._mps_stage_dtype = None
         model._mps_optimized = True
 
 
+def ensure_stages_ready(model) -> None:
+    """Join any background Stage 1/2 loader thread and attach the stages."""
+    future = getattr(model, "_stage_future", None)
+    if future is None:
+        return
+    model._stage_future = None
+    stage1, stage2, missing_count, fast_recon = future.result()
+    model.stage1 = stage1
+    model.stage2 = stage2
+    print(f"  loaded weights; omitted frozen foundation tensors={missing_count}", flush=True)
+    if fast_recon is True:
+        print("  Fast MPS reconstruction enabled", flush=True)
+    elif fast_recon is False:
+        print("  Unsupported output head, using standard reconstruction", flush=True)
+
+
 def load_model(paths: RuntimePaths, device: str = "cuda", *,
                mps_fast_load=False, mps_bf16=False, mps_fp16=False,
-               mps_fast_reconstruction=False) -> CorridorKeyV3:
+               mps_fast_reconstruction=False, defer_stages=False) -> CorridorKeyV3:
     paths.validate()
     prepare_runtime_environment(paths)
-    ckpt = load_runtime_checkpoint(paths.weights)
-    if ckpt.get("format") != "corridorkey_v2_runtime_checkpoint":
-        raise RuntimeError(f"{paths.weights} is not a CorridorKey v2 runtime checkpoint")
-    cfg = dict(ckpt["model_config"])
+    is_mps = torch.device(device).type == "mps"
+    mps_fp16 = bool(mps_fp16) and is_mps
+    mps_bf16 = (bool(mps_bf16) or bool(mps_fast_reconstruction)) and not mps_fp16
+    optimize = is_mps and (mps_fast_load or mps_bf16 or mps_fp16)
+    checkpoint_init = optimize and (mps_bf16 or mps_fp16)
+    weights_path = Path(paths.weights)
+    is_safetensors = weights_path.suffix == ".safetensors"
+
+    stream_after_build = checkpoint_init and is_safetensors
+    if stream_after_build:
+        raw_header, _, _ = read_safetensors_header(weights_path)
+        header = raw_header.get("__metadata__") or {}
+        if header.get("format") != "corridorkey_v2_runtime_checkpoint":
+            raise RuntimeError(f"{paths.weights} is not a CorridorKey v2 runtime checkpoint")
+        cfg = json.loads(header.get("model_config", "{}"))
+        ckpt = None
+    else:
+        ckpt = load_runtime_checkpoint(paths.weights)
+        if ckpt.get("format") != "corridorkey_v2_runtime_checkpoint":
+            raise RuntimeError(f"{paths.weights} is not a CorridorKey v2 runtime checkpoint")
+        cfg = dict(ckpt["model_config"])
+
     cfg["cradio_repo"] = str(paths.cradio_dir)
     cfg["moge_checkpoint"] = str(paths.moge_checkpoint)
     cfg["rvm_ckpt"] = str(paths.rvm_ckpt)
     cfg["foundation_stats_path"] = str(paths.foundation_stats)
     cfg["gradient_checkpoint"] = False
-    is_mps = torch.device(device).type == "mps"
-    mps_fp16 = bool(mps_fp16) and is_mps
-    mps_bf16 = (bool(mps_bf16) or bool(mps_fast_reconstruction)) and not mps_fp16
-    optimize = is_mps and (mps_fast_load or mps_bf16 or mps_fp16)
     # Convert foundations on CPU before phase 1 transfers them to Metal.
-    cfg["checkpoint_init"] = optimize and (mps_bf16 or mps_fp16)
-    cfg["device"] = "cpu" if cfg["checkpoint_init"] else device
+    cfg["checkpoint_init"] = checkpoint_init
+    cfg["device"] = "cpu" if checkpoint_init else device
     cfg["stage1_recurrent_64_sites"] = ()
+    if checkpoint_init and is_safetensors:
+        cfg["bf16_foundations"] = True
 
-    print(f"Loading CorridorKey v2 runtime weights: {paths.weights}")
+    print(f"Loading CorridorKey v2 runtime weights: {paths.weights}", flush=True)
+    if ckpt is None:
+        cfg["defer_stages"] = True
+        model = CorridorKeyV3(**cfg)
+        model._runtime_device = torch.device(device)
+        model.eval()
+        _prepare_mps_inference(model, bf16=mps_bf16, fp16=mps_fp16, prepare_stages=False)
+        missing_count = len(model.foundations.state_dict())
+        want_fast_recon = bool(mps_fast_reconstruction or mps_fp16)
+        future: Future = Future()
+
+        def _load_stages_sync():
+            stage1, stage2 = model.build_stages()
+            td_fn, grp_fn = _collect_stage_stream_plan(
+                stage1, stage2, fp16=mps_fp16, bf16=mps_bf16)
+            prepacked: dict[str, list[torch.Tensor]] = {}
+            loaded = load_runtime_checkpoint(
+                weights_path, streaming=True,
+                target_dtype_fn=td_fn, group_fn=grp_fn, prepacked_out=prepacked)
+            sd = loaded["state_dict"]
+            del loaded
+            s1_sd = {}
+            s2_sd = {}
+            unexpected = []
+            for k, v in sd.items():
+                if k.startswith("stage1."):
+                    s1_sd[k[7:]] = v
+                elif k.startswith("stage2."):
+                    s2_sd[k[7:]] = v
+                elif not k.startswith("foundations."):
+                    unexpected.append(k)
+            del sd
+            m1, u1 = stage1.load_state_dict(s1_sd, strict=False, assign=True)
+            m2, u2 = stage2.load_state_dict(s2_sd, strict=False, assign=True)
+            del s1_sd, s2_sd
+            missing = [f"stage1.{k}" for k in m1] + [f"stage2.{k}" for k in m2]
+            unexpected.extend(f"stage1.{k}" for k in u1)
+            unexpected.extend(f"stage2.{k}" for k in u2)
+            if missing or unexpected:
+                raise RuntimeError(
+                    "runtime checkpoint did not match model: "
+                    f"missing={missing[:8]} unexpected={unexpected[:8]}")
+            stage1.eval()
+            stage2.eval()
+            _prepare_mps_stage(stage1, bf16=mps_bf16, fp16=mps_fp16, prepacked=prepacked.get("stage1"))
+            _prepare_mps_stage(stage2, bf16=mps_bf16, fp16=mps_fp16, prepacked=prepacked.get("stage2"))
+            del prepacked
+            fast_recon = None
+            if want_fast_recon:
+                fast_recon = _supports_patch_projection(stage2.depatchify)
+                stage2.fast_reconstruction = fast_recon
+            return stage1, stage2, missing_count, fast_recon
+
+        if not defer_stages:
+            stage1, stage2, missing_count, fast_recon = _load_stages_sync()
+            model.stage1 = stage1
+            model.stage2 = stage2
+            print(f"  loaded weights; omitted frozen foundation tensors={missing_count}", flush=True)
+            if fast_recon is True:
+                print("  Fast MPS reconstruction enabled", flush=True)
+            elif fast_recon is False:
+                print("  Unsupported output head, using standard reconstruction", flush=True)
+            return model
+
+        def _load_stages_bg() -> None:
+            try:
+                future.set_result(_load_stages_sync())
+            except BaseException as exc:
+                future.set_exception(exc)
+
+        model._stage_future = future
+        threading.Thread(target=_load_stages_bg, name="ck-load-stages", daemon=True).start()
+        return model
+
     model = CorridorKeyV3(**cfg)
     model._runtime_device = torch.device(device)
     # Adopt checkpoint tensors directly instead of copying each into a fresh buffer.
@@ -395,10 +591,6 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
         raise RuntimeError(
             "runtime checkpoint did not match model: "
             f"missing={train_missing[:8]} unexpected={train_unexpected[:8]}")
-    if cfg["checkpoint_init"]:
-        for name, tensor in (*model.named_parameters(), *model.named_buffers()):
-            if tensor.is_meta:
-                raise RuntimeError(f"Uninitialized tensor after checkpoint load: {name}")
     print(f"  loaded weights; omitted frozen foundation tensors={len(missing)}")
     model.eval()
     del ckpt
@@ -516,8 +708,8 @@ def precompute_foundations_to_memmap(model, source, meta, prefix: Path,
     T_all = int(meta["num_frames"])
     H, W = meta["shape_hw"]
     h64, w64 = H // 64, W // 64
-    C_cradio = int(getattr(model.stage1, "cradio_dim", 0) or 0)
-    C_moge = int(getattr(model.stage1, "moge_dim", 0) or 0)
+    C_cradio = int(getattr(model.stage1, "cradio_dim", None) or model.foundations.cradio_dim)
+    C_moge = int(getattr(model.stage1, "moge_dim", None) or model.foundations.moge_dim)
     if C_moge <= 0:
         raise RuntimeError("MoGe is required for this model")
     paths = {
@@ -568,22 +760,24 @@ def precompute_foundations_to_memmap(model, source, meta, prefix: Path,
 
 def _phase1_setup(model, *, stage1_on_gpu: bool = True):
     device = model_device(model)
-    model.foundations.to(device)
+    move_packed(model.foundations, device)
     # Low-VRAM mode precomputes foundation features first, so stage 1 waits on CPU.
     if stage1_on_gpu:
-        model.stage1.to(device)
-    else:
-        model.stage1.cpu()
-    model.stage2.cpu()
+        ensure_stages_ready(model)
+        move_packed(model.stage1, device)
+    elif model.stage1 is not None:
+        move_packed(model.stage1, "cpu")
+    if model.stage2 is not None:
+        move_packed(model.stage2, "cpu")
     empty_cache(device)
 
 
 def _phase2_setup(model):
     device = model_device(model)
-    model.foundations.cpu()
-    model.stage1.cpu()
+    move_packed(model.foundations, "cpu")
+    move_packed(model.stage1, "cpu")
     empty_cache(device)
-    model.stage2.to(device)
+    move_packed(model.stage2, device)
     synchronize(device)
 
 
@@ -1036,8 +1230,6 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             if none_path(initial_hint_path) is not None else None
         )
         _phase1_setup(model, stage1_on_gpu=not cfg.low_vram)
-        if cfg.low_vram:
-            configure_low_vram_inference(model, cfg)
         rvm_path = cfg.temp_dir / f"{clip_name}_rvm_feat.f16"
         baton_path = cfg.temp_dir / f"{clip_name}_baton.f16"
         foundation_prefix = cfg.temp_dir / f"{clip_name}_foundation"
@@ -1064,12 +1256,15 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 model, input_path, meta, foundation_prefix,
                 chunk=foundation_chunk,
                 reader_kind=reader_kind)
-            model.foundations.cpu()
-            model.stage2.cpu()
-            model.stage1.to(device)
+            move_packed(model.foundations, "cpu")
+            ensure_stages_ready(model)
+            configure_low_vram_inference(model, cfg)
+            move_packed(model.stage2, "cpu")
+            move_packed(model.stage1, device)
             empty_cache(device)
         else:
-            model.stage2.to(device)
+            ensure_stages_ready(model)
+            move_packed(model.stage2, device)
             model.stage2.eval()
             empty_cache(device)
 

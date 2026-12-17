@@ -162,6 +162,9 @@ def init_orthogonal_rgb_passthrough_(
     random orthogonal complement. Returns False when the requested passthrough
     cannot be represented exactly.
     """
+    from .fast_load import is_skip_init_active
+    if is_skip_init_active():
+        return False
     if patchify.overlap_mult != 1 or depatchify.overlap_mult != 1:
         return False
     if depatchify.linear is None:
@@ -519,9 +522,10 @@ class FusionLinSwiglu(nn.Module):
 
         # Straight linear shortcut — semi-orthogonal VFM projection + zero aux.
         self.linear_shortcut = nn.Linear(in_dim, out_dim, bias=bias)
+        from .fast_load import is_skip_init_active
         with torch.no_grad():
             self.linear_shortcut.weight.zero_()
-            if vfm_dim > 0:
+            if vfm_dim > 0 and not is_skip_init_active():
                 if out_dim == vfm_dim:
                     idx = torch.arange(out_dim)
                     self.linear_shortcut.weight[idx, idx] = 1.0

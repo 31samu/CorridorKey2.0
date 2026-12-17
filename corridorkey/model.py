@@ -26,6 +26,7 @@ import torch
 import torch.nn as nn
 
 from .foundations import FrozenFoundations
+from .fast_load import move_packed, skip_param_init
 from .stage1 import Stage1
 from .stage2 import Stage2
 from .rope import refresh_all_augs
@@ -112,6 +113,8 @@ class CorridorKeyV3(nn.Module):
         rope_rescale_coords: float = None,
         rope_base: float = 100.0,
         checkpoint_init: bool = False,
+        bf16_foundations: bool = False,
+        defer_stages: bool = False,
     ):
         super().__init__()
         self.gradient_checkpoint = gradient_checkpoint
@@ -126,76 +129,90 @@ class CorridorKeyV3(nn.Module):
             rvm_ckpt=rvm_ckpt,
             stats_path=foundation_stats_path,
             encoder_only=checkpoint_init,
+            bf16_weights=bf16_foundations,
         )
 
-        def build_stage(stage, **kwargs):
-            if not checkpoint_init:
-                return stage(**kwargs)
-            # Runtime assigns all stage parameters directly from the checkpoint.
-            with torch.device("meta"):
-                return stage(**kwargs)
-
-        self.stage1 = build_stage(Stage1,
-            d_16=d_16, d_64=d_64,
-            cradio_dim=self.foundations.cradio_dim,
-            moge_dim=self.foundations.moge_dim,
-            rvm_dim=self.foundations.rvm_dim,
-            n_enc_16=n_enc_16, n_body_64=n_body_64, n_dec_16=n_dec_16,
-            num_heads_16=num_heads_16, num_heads_64=num_heads_64,
-            window_HW=window_HW, mlp_mult=mlp_mult,
-            local_mix_kernel=stage1_local_mix_kernel,
-            local_mix_init_std=stage1_local_mix_init_std,
-            body64_local_mix_kernel=stage1_body64_local_mix_kernel,
-            body64_local_mix_init_std=stage1_body64_local_mix_init_std,
-            body64_mlp_hidden=stage1_body64_mlp_hidden,
-            body64_direct_concat=stage1_body64_direct_concat,
-            recurrent_64_sites=stage1_recurrent_64_sites,
-            hint_adaln_blocks=stage1_hint_adaln_blocks,
-            mid_16_blocks=stage1_mid_16_blocks,
-            mlp_dw_kernel=mlp_dw_kernel,
-            qkv_dw_kernel=qkv_dw_kernel,
-            qkv_dw_fraction=qkv_dw_fraction,
-            gradient_checkpoint=gradient_checkpoint,
-            overlap_patchify=overlap_patchify,
-            overlap_mult=overlap_mult,
-            depatch_fourier_features=depatch_fourier_features,
-            depatch_fourier_kernel=depatch_fourier_kernel,
-            enable_mae_mask_tokens=enable_mae_mask_tokens,
-            bottleneck_head_stride=bottleneck_head_stride,
-            rope_shift_coords=rope_shift_coords,
-            rope_jitter_coords=rope_jitter_coords,
-            rope_rescale_coords=rope_rescale_coords,
-            rope_base=rope_base,
+        self._stage_kwargs = (
+            dict(
+                d_16=d_16, d_64=d_64,
+                cradio_dim=self.foundations.cradio_dim,
+                moge_dim=self.foundations.moge_dim,
+                rvm_dim=self.foundations.rvm_dim,
+                n_enc_16=n_enc_16, n_body_64=n_body_64, n_dec_16=n_dec_16,
+                num_heads_16=num_heads_16, num_heads_64=num_heads_64,
+                window_HW=window_HW, mlp_mult=mlp_mult,
+                local_mix_kernel=stage1_local_mix_kernel,
+                local_mix_init_std=stage1_local_mix_init_std,
+                body64_local_mix_kernel=stage1_body64_local_mix_kernel,
+                body64_local_mix_init_std=stage1_body64_local_mix_init_std,
+                body64_mlp_hidden=stage1_body64_mlp_hidden,
+                body64_direct_concat=stage1_body64_direct_concat,
+                recurrent_64_sites=stage1_recurrent_64_sites,
+                hint_adaln_blocks=stage1_hint_adaln_blocks,
+                mid_16_blocks=stage1_mid_16_blocks,
+                mlp_dw_kernel=mlp_dw_kernel,
+                qkv_dw_kernel=qkv_dw_kernel,
+                qkv_dw_fraction=qkv_dw_fraction,
+                gradient_checkpoint=gradient_checkpoint,
+                overlap_patchify=overlap_patchify,
+                overlap_mult=overlap_mult,
+                depatch_fourier_features=depatch_fourier_features,
+                depatch_fourier_kernel=depatch_fourier_kernel,
+                enable_mae_mask_tokens=enable_mae_mask_tokens,
+                bottleneck_head_stride=bottleneck_head_stride,
+                rope_shift_coords=rope_shift_coords,
+                rope_jitter_coords=rope_jitter_coords,
+                rope_rescale_coords=rope_rescale_coords,
+                rope_base=rope_base,
+            ),
+            dict(
+                d=d_stage2, d_baton=d_16,
+                num_heads=num_heads_stage2,
+                num_blocks=n_blocks_stage2,
+                num_final_blocks=n_final_blocks_stage2,
+                window_size=window_size_stage2,
+                mlp_mult=mlp_mult,
+                gradient_checkpoint=gradient_checkpoint,
+                overlap_patchify=overlap_patchify,
+                overlap_mult=overlap_mult,
+                depatch_fourier_features=depatch_fourier_features,
+                depatch_fourier_kernel=depatch_fourier_kernel,
+                enable_mae_mask_tokens=enable_mae_mask_tokens,
+                local_mix_kernel=stage2_local_mix_kernel,
+                local_mix_init_std=stage2_local_mix_init_std,
+                mlp_dw_kernel=mlp_dw_kernel,
+                qkv_dw_kernel=qkv_dw_kernel,
+                qkv_dw_fraction=qkv_dw_fraction,
+                refine4_blocks=refine4_blocks,
+                refine4_width=refine4_width,
+                refine4_token_channels=refine4_token_channels,
+                refine4_kernel=refine4_kernel,
+                refine4_expansion=refine4_expansion,
+                rope_shift_coords=rope_shift_coords,
+                rope_jitter_coords=rope_jitter_coords,
+                rope_rescale_coords=rope_rescale_coords,
+                rope_base=rope_base,
+            ),
         )
+        self._checkpoint_init = checkpoint_init
+        if defer_stages:
+            self.stage1 = None
+            self.stage2 = None
+            return
 
-        self.stage2 = build_stage(Stage2,
-            d=d_stage2, d_baton=d_16,
-            num_heads=num_heads_stage2,
-            num_blocks=n_blocks_stage2,
-            num_final_blocks=n_final_blocks_stage2,
-            window_size=window_size_stage2,
-            mlp_mult=mlp_mult,
-            gradient_checkpoint=gradient_checkpoint,
-            overlap_patchify=overlap_patchify,
-            overlap_mult=overlap_mult,
-            depatch_fourier_features=depatch_fourier_features,
-            depatch_fourier_kernel=depatch_fourier_kernel,
-            enable_mae_mask_tokens=enable_mae_mask_tokens,
-            local_mix_kernel=stage2_local_mix_kernel,
-            local_mix_init_std=stage2_local_mix_init_std,
-            mlp_dw_kernel=mlp_dw_kernel,
-            qkv_dw_kernel=qkv_dw_kernel,
-            qkv_dw_fraction=qkv_dw_fraction,
-            refine4_blocks=refine4_blocks,
-            refine4_width=refine4_width,
-            refine4_token_channels=refine4_token_channels,
-            refine4_kernel=refine4_kernel,
-            refine4_expansion=refine4_expansion,
-            rope_shift_coords=rope_shift_coords,
-            rope_jitter_coords=rope_jitter_coords,
-            rope_rescale_coords=rope_rescale_coords,
-            rope_base=rope_base,
-        )
+        self.stage1, self.stage2 = self.build_stages()
+
+    def build_stages(self):
+        s1_kw, s2_kw = self._stage_kwargs
+        if not self._checkpoint_init:
+            return Stage1(**s1_kw), Stage2(**s2_kw)
+        # Skip random init on CPU instead of using torch.device("meta"),
+        # avoiding lazy sympy/torch._dynamo/torch.onnx imports in PyTorch 2.9.
+        with skip_param_init():
+            return Stage1(**s1_kw), Stage2(**s2_kw)
+
+    def cpu(self):
+        return move_packed(self, "cpu")
 
     def forward(
         self,

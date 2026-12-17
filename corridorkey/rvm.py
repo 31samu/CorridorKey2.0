@@ -472,7 +472,9 @@ def load_rvm_npz(model: RVMVideoSiamMAE, npz_path: str,
     Drops the MAE pretrain decoder, mask_token, and detokenizer paths —
     only encoder + rnn_core + tokenizer + cls_token are consumed.
     """
-    raw = dict(np.load(npz_path, allow_pickle=False))
+    keep_prefixes = ('tokenizer/', 'cls_token', 'encoder/', 'rnn_core/')
+    with np.load(npz_path, allow_pickle=False) as archive:
+        raw = {k: archive[k] for k in archive.files if k.startswith(keep_prefixes)}
     tree = _recover_tree(raw)
 
     sd_out = {}
@@ -529,7 +531,8 @@ def load_rvm_npz(model: RVMVideoSiamMAE, npz_path: str,
     _convert_ln(sd_out, 'rnn_core.transformer.output_norm.', tfm['output_norm'])
 
     # -- Load. -------------------------------------------------------------
-    missing, unexpected = model.load_state_dict(sd_out, strict=False)
+    on_cpu = model.patch_embed.weight.device.type == 'cpu'
+    missing, unexpected = model.load_state_dict(sd_out, strict=False, assign=on_cpu)
     if verbose:
         print(f"[RVM] loaded {npz_path} ({len(sd_out)} tensors)")
         # base_posenc is a non-persistent buffer — expected "missing"
