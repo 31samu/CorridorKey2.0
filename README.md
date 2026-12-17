@@ -4,14 +4,15 @@
 
 This community fork builds on [jslinker's Mac port](https://github.com/jslinker/CorridorKey2.0/tree/ccb897c703eb272212323f3d45683d577bfb2e84)
 of [CorridorKey 2.0](https://github.com/nikopueringer/CorridorKey2.0).
-The `mps-optimized` branch adds three optional flags to `infer.py` for testing with Blender frame sequences.
+The `mps-optimized` branch adds four optional flags to `infer.py` for testing with Blender frame sequences.
 The original model downloads and [licence](LICENSE) still apply.
 
 | Flag | Effect on Apple Silicon |
 | --- | --- |
 | `--mps_fast_load` | Reuse checkpoint tensors, freeze the model and remove unused MoGe prediction heads. |
 | `--mps_bf16` | Load stages directly from the checkpoint, load only the MoGe encoder when compatible and convert linear and convolution parameters to BF16 on CPU before transfer to Metal. Compare the output on your footage before relying on reduced precision. |
-| `--mps_fast_reconstruction` | Includes BF16 inference. Projects Stage 2 features into overlapping patches and combines them in FP32. Rounding can change individual pixels. |
+| `--mps_fp16` | Load stages directly from the checkpoint and run Stage 1 and Stage 2 in pure FP16 without autocast overhead, keeping frozen foundations on the BF16-weight path and RoPE periods in FP32. Includes fast loading and fast reconstruction. |
+| `--mps_fast_reconstruction` | Includes BF16 inference unless `--mps_fp16` is also passed. Projects Stage 2 features into overlapping patches and combines them in FP32. Rounding can change individual pixels. |
 
 For example, after setup, use a folder of scene-linear EXRs at 25 fps:
 
@@ -28,7 +29,7 @@ inputs and outputs to BF16, but perform the matrix calculation in FP32.
 The original linear path handles small inputs and projections where either FP32
 activation would exceed 128 MiB.
 
-Omit all three flags to keep the original parameter precision. CUDA ignores these options.
+Omit these flags to keep the original parameter precision. CUDA ignores these options.
 
 ### Blender cache output
 

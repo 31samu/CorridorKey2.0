@@ -302,14 +302,16 @@ def _project_patches(tokens: torch.Tensor, conv: nn.ConvTranspose2d,
     # Each token writes four 16x16 quadrants. Limit the FP32 projection to
     # about 64 MiB per band, independently of frame height and batch size.
     band_rows = max(1, max_tokens // cols)
+    out_dtype = torch.float16 if tokens.dtype == torch.float16 else torch.bfloat16
     weight = conv.weight.flatten(1).float()
-    result = tokens.new_empty((batch, 4, height, width), dtype=torch.bfloat16)
+    bias = conv.bias.to(out_dtype)[:, None, None]
+    result = tokens.new_empty((batch, 4, height, width), dtype=out_dtype)
     for index, frame in enumerate(tokens):
         canvas = frame.new_zeros((4, height + 16, width + 16), dtype=torch.float32)
         for start in range(0, rows, band_rows):
             band = frame[start:start + band_rows]
             h = band.shape[0]
-            patches = band.bfloat16().float() @ weight
+            patches = (band.float() if out_dtype == torch.float16 else band.bfloat16().float()) @ weight
             patches = patches.view(h, cols, 4, 2, 16, 2, 16)
             for dy in range(2):
                 for dx in range(2):
@@ -317,8 +319,8 @@ def _project_patches(tokens: torch.Tensor, conv: nn.ConvTranspose2d,
                     y, x = (start + dy) * 16, dx * 16
                     canvas[:, y:y + h * 16, x:x + width].add_(tile.reshape(4, h * 16, width))
             del patches, tile
-        # MPS rounds the convolution to BF16 before adding its bias.
-        result[index] = canvas[:, 8:-8, 8:-8].bfloat16() + conv.bias[:, None, None]
+        # MPS rounds the convolution output to the low-precision dtype before adding bias.
+        result[index] = canvas[:, 8:-8, 8:-8].to(out_dtype) + bias
         del canvas
     return result
 
@@ -563,13 +565,20 @@ class Stage2(nn.Module):
         # Depatchify to /1. With production dims and non-overlap patching,
         # FG rows are the exact inverse of patch_1 at init; alpha rows and
         # baton columns are zero.
-        feat_ch_first = x.permute(0, 3, 1, 2).contiguous()     # (BT, d, H/16, W/16)
-        if (self.fast_reconstruction and x.device.type == "mps"
-                and not self.training and not torch.is_grad_enabled()
-                and torch.is_autocast_enabled("mps") and torch.get_autocast_dtype("mps") == torch.bfloat16):
+        use_fast_recon = (
+            self.fast_reconstruction and x.device.type == "mps"
+            and not self.training and not torch.is_grad_enabled()
+            and (
+                (x.dtype == torch.float16 and not torch.is_autocast_enabled("mps"))
+                or (torch.is_autocast_enabled("mps") and torch.get_autocast_dtype("mps") == torch.bfloat16)
+            )
+        )
+        if use_fast_recon:
             with torch.autocast("mps", enabled=False):
                 out_raw = _project_patches(x, self.depatchify.deconv)
+            feat_ch_first = x.permute(0, 3, 1, 2).contiguous() if self.refine4 is not None else None
         else:
+            feat_ch_first = x.permute(0, 3, 1, 2).contiguous()     # (BT, d, H/16, W/16)
             out_raw = self.depatchify(feat_ch_first)
         if self.refine4 is not None:
             refined = out_raw + self.refine4(rgb_flat, feat_ch_first)

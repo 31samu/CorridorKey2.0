@@ -57,6 +57,9 @@ def main():
                     help="Reuse checkpoint storage and omit unused MoGe heads on MPS.")
     ap.add_argument("--mps_bf16", action="store_true",
                     help="Also preconvert MPS linear and convolution weights to BF16. Includes fast loading.")
+    ap.add_argument("--mps_fp16", action="store_true",
+                    help="Run MPS Stage 1 and Stage 2 in pure FP16 without autocast overhead. "
+                         "Includes fast loading and fast reconstruction.")
     ap.add_argument("--mps_fast_reconstruction", action="store_true",
                     help="Use FP32 patch projection for the MPS Stage 2 output. Includes --mps_bf16. "
                          "Small pixel differences are possible.")
@@ -183,7 +186,8 @@ def main():
         exr_compression=args.exr_compression,
     )
     model = load_model(paths, device=device, mps_fast_load=args.mps_fast_load,
-                       mps_bf16=args.mps_bf16, mps_fast_reconstruction=args.mps_fast_reconstruction)
+                       mps_bf16=args.mps_bf16, mps_fp16=args.mps_fp16,
+                       mps_fast_reconstruction=args.mps_fast_reconstruction)
     run_inference(
         model,
         args.input,

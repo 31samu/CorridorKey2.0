@@ -92,17 +92,32 @@ static at::Tensor attention(const at::Tensor& q, const at::Tensor& k, const at::
             for (NSNumber* index in entry[1]) [ordered addObject:inputs[index.unsignedIntegerValue]];
             MPSGraphTensorData* target = [[MPSGraphTensorData alloc]
                 initWithMTLBuffer:buffer(output) shape:qs dataType:type];
+            // Retain PyTorch-owned tensor storages until the GPU finishes this
+            // command buffer so execution stays asynchronous without stalling.
+            auto q_keep = q.storage();
+            auto k_keep = k.storage();
+            auto v_keep = v.storage();
+            auto o_keep = output.storage();
+            [command addCompletedHandler:^(id<MTLCommandBuffer>) {
+                (void)q_keep;
+                (void)k_keep;
+                (void)v_keep;
+                (void)o_keep;
+            }];
             [(MPSGraphExecutable*)entry[0] encodeToCommandBuffer:command inputsArray:ordered
                 resultsArray:@[target] executionDescriptor:nil];
-            torch::mps::commit();
         });
     }
-    // PyTorch owns the buffers. Complete their native use before returning.
-    torch::mps::synchronize();
     return output;
+}
+
+static bool is_async() {
+    return true;
 }
 
 TORCH_LIBRARY(corridorkey_mps, m) {
     m.def("attention(Tensor q, Tensor k, Tensor v) -> Tensor");
     m.impl("attention", c10::DispatchKey::MPS, TORCH_FN(attention));
+    m.def("is_async() -> bool");
+    m.impl("is_async", TORCH_FN(is_async));
 }

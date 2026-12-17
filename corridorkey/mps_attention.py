@@ -33,6 +33,39 @@ def available():
     return os.environ.get('CORRIDORKEY_MPS_NATIVE_ATTENTION', '1') != '0' and _operator() is not None
 
 
+@lru_cache(maxsize=1)
+def _supports_async():
+    if _operator() is None:
+        return False
+    fn = getattr(torch.ops.corridorkey_mps, 'is_async', None)
+    return fn is not None and bool(fn())
+
+
+def is_async():
+    return available() and _supports_async()
+
+
+def _zero_offset_contiguous(x):
+    if not x.is_contiguous() or x.storage_offset():
+        return x.clone(memory_format=torch.contiguous_format)
+    return x
+
+
+def call(q, k, v, *, min_elems=None):
+    """Run native unmasked MPSGraph SDPA when available and large enough."""
+    if q.device.type != 'mps' or q.ndim != 4 or torch.is_grad_enabled() or not available():
+        return None
+    if q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype:
+        return None
+    if min_elems is None:
+        # Legacy synchronous builds stall the GPU queue on every call, so only
+        # use them for large full-spatial layers. Async builds stay pipelined.
+        min_elems = 500_000 if _supports_async() else 10_000_000
+    if q.shape[0] * q.shape[1] * q.shape[2] * k.shape[2] < min_elems:
+        return None
+    return _operator()(_zero_offset_contiguous(q), _zero_offset_contiguous(k), _zero_offset_contiguous(v))
+
+
 def prepare(q, k, v):
     """Return a query-slice runner, or None for the unchanged PyTorch path.
 
@@ -46,14 +79,8 @@ def prepare(q, k, v):
     if q.dtype not in (torch.float32, torch.float16, torch.bfloat16):
         return None
     operator = _operator()
-
-    def buffer(x):
-        if not x.is_contiguous() or x.storage_offset():
-            return x.clone(memory_format=torch.contiguous_format)
-        return x
-
-    k, v = buffer(k), buffer(v)
+    k, v = _zero_offset_contiguous(k), _zero_offset_contiguous(v)
 
     def run(start, end):
-        return operator(buffer(q[:, :, start:end]), k, v)
+        return operator(_zero_offset_contiguous(q[:, :, start:end]), k, v)
     return run

@@ -87,8 +87,13 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.rms_norm(x, self.normalized_shape,
-                           self.weight.to(x.dtype), self.eps)
+        if x.device.type == "mps":
+            from .mps_kernels import rms_norm as mps_rms_norm
+            fast = mps_rms_norm(x, self.weight, self.eps)
+            if fast is not None:
+                return fast
+        w = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
+        return F.rms_norm(x, self.normalized_shape, w, self.eps)
 
 
 def icnr_init_(conv: nn.Conv2d, upscale_factor: int):
@@ -309,7 +314,23 @@ class SwiGLU(nn.Module):
         y = self.dw(y).permute(0, 2, 3, 1)
         return y.reshape(shape_out)
 
+    def _fused_mps(self, x: torch.Tensor, w_gu: torch.Tensor) -> torch.Tensor:
+        b_gu = getattr(self, '_b_gu', None)
+        gu = F.linear(x, w_gu, b_gu)
+        from .mps_kernels import silu_mul_split
+        h = silu_mul_split(gu)
+        if h is None:
+            g, u = gu.chunk(2, dim=-1)
+            h = F.silu(g) * u
+        return self.w_down(h)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w_gu = getattr(self, '_w_gu', None)
+        use_fused = (
+            w_gu is not None and not self.training and not torch.is_grad_enabled()
+            and self.dw is None and x.device.type == "mps"
+            and w_gu.device == x.device and w_gu.dtype == x.dtype
+        )
         chunk_tokens = int(getattr(self, 'inference_chunk_tokens', 0) or 0)
         if (chunk_tokens > 0 and not self.training and self.dw is None
                 and x.numel() // x.shape[-1] > chunk_tokens):
@@ -319,9 +340,14 @@ class SwiGLU(nn.Module):
             out = y.new_empty(y.shape)
             for start in range(0, y.shape[0], chunk_tokens):
                 yi = y[start:start + chunk_tokens]
-                h = F.silu(self.w_gate(yi)) * self.w_up(yi)
-                out[start:start + yi.shape[0]] = self.w_down(h)
+                if use_fused:
+                    out[start:start + yi.shape[0]] = self._fused_mps(yi, w_gu)
+                else:
+                    h = F.silu(self.w_gate(yi)) * self.w_up(yi)
+                    out[start:start + yi.shape[0]] = self.w_down(h)
             return out.reshape(shape)
+        if use_fused:
+            return self._fused_mps(x, w_gu)
         h = F.silu(self.w_gate(x)) * self.w_up(x)
         h = self._dw_spatial(h)
         return self.w_down(h)
@@ -367,6 +393,15 @@ class DepthwiseSwiGLU2D(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x: (B, H, W, C). Returns a residual branch in the same layout."""
         u = self.norm(x)
+        wv = getattr(self, '_wv', None)
+        wg = getattr(self, '_wg', None)
+        if (wv is not None and wg is not None and self.kernel_size == 7
+                and u.device.type == "mps" and not self.training
+                and self.value.bias is not None and self.gate.bias is not None):
+            from .mps_kernels import dw_swiglu_7x7
+            fast = dw_swiglu_7x7(u, wv, wg, self.value.bias, self.gate.bias, self.gamma)
+            if fast is not None:
+                return fast
         # NHWC-contiguous -> NCHW shape with channels-last strides. Avoid an
         # explicit contiguous copy; cuDNN handles this layout efficiently.
         u = u.permute(0, 3, 1, 2)
@@ -875,6 +910,23 @@ def _mps_region_index(indices: tuple[int, ...], device: torch.device) -> torch.T
     return torch.tensor(indices, device=device, dtype=torch.long)
 
 
+def _mps_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    if q.device.type == "mps" and not torch.is_grad_enabled():
+        from .mps_attention import call as native_call
+        fast = native_call(q, k, v)
+        if fast is not None:
+            return fast
+    return F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
+
+
+def _resolve_mps_attn_batch(requested: int, total: int, elems_per_item: int,
+                            max_elems: int) -> int:
+    if requested <= 0 or max_elems <= 0 or elems_per_item <= 0:
+        return requested
+    allowed = max(requested, max_elems // elems_per_item)
+    return 0 if allowed >= total else allowed
+
+
 def _sdpa_with_region_groups(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -895,7 +947,12 @@ def _sdpa_with_region_groups(
     cache_indices = q.device.type == "mps" and not torch.is_grad_enabled()
     if cache_indices and not groups and len(full_idx) == num_windows:
         # A chunk entirely inside the image needs no gathering or scattering.
-        return F.scaled_dot_product_attention(q, k, v)
+        return _mps_sdpa(q, k, v)
+    if cache_indices and groups and q.dtype in (torch.bfloat16, torch.float16):
+        from .mps_kernels import sdpa_region_groups_batched
+        fast = sdpa_region_groups_batched(q, k, v, num_windows, full_idx, groups, _mps_sdpa)
+        if fast is not None:
+            return fast
 
     def index_tensor(indices: tuple[int, ...]) -> torch.Tensor:
         if cache_indices:
@@ -964,7 +1021,7 @@ def _window_attention_batched(q, k, v, *, window_batch=0,
         if region_groups is not None:
             num_windows, full_idx, groups = region_groups
             if num_windows <= 0:
-                value = F.scaled_dot_product_attention(qs, ks, vs)
+                value = _mps_sdpa(qs, ks, vs)
             else:
                 if count % num_windows:
                     raise ValueError("cached window count does not divide attention batch")
@@ -981,7 +1038,7 @@ def _window_attention_batched(q, k, v, *, window_batch=0,
         elif region_ids is not None:
             value = _sdpa_with_region_ids(qs, ks, vs, region_ids[start:end])
         else:
-            value = F.scaled_dot_product_attention(qs, ks, vs)
+            value = _mps_sdpa(qs, ks, vs)
         out[start:end] = value
     return out
 
@@ -1071,6 +1128,14 @@ class QKVDepthwiseSpatial(nn.Module):
                 f"QKVDepthwiseSpatial expects NHWC or NTHWC, got {tuple(qkv.shape)}")
         if C3 != 3 * self.dim:
             raise ValueError(f"QKV channel count {C3} != 3*dim {3 * self.dim}")
+        w_packed = getattr(self, '_w_packed', None)
+        if (w_packed is not None and self.kernel_size == 7
+                and y.device.type == "mps" and not self.training
+                and self.dw.bias is not None):
+            from .mps_kernels import dw_conv_7x7_nhwc
+            fast = dw_conv_7x7_nhwc(y, w_packed, self.dw.bias)
+            if fast is not None:
+                return fast.reshape(out_shape)
         y = y.permute(0, 3, 1, 2)
         mode = 'reflect' if H > self.pad and W > self.pad else 'replicate'
 
@@ -1187,6 +1252,10 @@ class SwinAttention2D(nn.Module):
         k = apply_rotary(k, cos, sin)
 
         window_batch = int(getattr(self, 'inference_window_batch', 0) or 0)
+        if window_batch > 0 and not self.training and x.device.type == 'mps':
+            max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
+            window_batch = _resolve_mps_attn_batch(
+                window_batch, nW_total, self.num_heads * N * N, max_elems)
         if window_batch > 0 and not self.training and nW_total > window_batch:
             mask = None
             if attn_mask is not None:
@@ -1236,7 +1305,7 @@ class SwinAttention2D(nn.Module):
                                                   attn_mask=attn_mask,
                                                   dropout_p=0.0, is_causal=False)
         else:
-            attn = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
+            attn = _mps_sdpa(q, k, v)
 
         attn = self.attn_gate(gate_tokens, attn)
         attn = attn.transpose(1, 2).reshape(nW_total, N, C)
@@ -1476,6 +1545,10 @@ class SwinAttention3D(nn.Module):
         nH_w, nW_w = Hp // H_w, Wp // W_w
         nW_total = B * nH_w * nW_w
         window_batch = int(getattr(self, 'inference_window_batch', 0) or 0)
+        if window_batch > 0 and not self.training and x.device.type == 'mps':
+            max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
+            window_batch = _resolve_mps_attn_batch(
+                window_batch, nW_total, self.num_heads * N * N, max_elems)
         if window_batch <= 0 and not self.training:
             elems_per_window = N * C
             max_windows = max(1, 200_000_000 // max(1, elems_per_window))
@@ -1550,8 +1623,7 @@ class SwinAttention3D(nn.Module):
                     q, k, v, attn_mask=pad_attn_mask[start:end],
                     dropout_p=0.0, is_causal=False)
             else:
-                attn = F.scaled_dot_product_attention(
-                    q, k, v, dropout_p=0.0, is_causal=False)
+                attn = _mps_sdpa(q, k, v)
             attn = self.attn_gate(gate_tokens, attn)
             attn = attn.transpose(1, 2).reshape(end - start, N, C)
             return self.proj(attn)
@@ -1646,8 +1718,7 @@ class SwinAttention3D(nn.Module):
                     q, k, v, attn_mask=pad_attn_mask[start:end],
                     dropout_p=0.0, is_causal=False)
             else:
-                attn = F.scaled_dot_product_attention(
-                    q, k, v, dropout_p=0.0, is_causal=False)
+                attn = _mps_sdpa(q, k, v)
             attn = self.attn_gate(gate_tokens[start:end], attn)
             attn = attn.transpose(1, 2).reshape(end - start, N, C)
             return self.proj(attn)
@@ -2049,14 +2120,17 @@ class CSwinAttention2D(nn.Module):
 
         # Independent strips can share the existing low-memory window limit.
         strip_batch = int(getattr(self, 'inference_strip_batch', 0) or 0)
+        if strip_batch > 0 and not self.training and x.device.type == 'mps':
+            max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
+            strip_elems = max(h_heads * H * H, w_heads * W * W)
+            strip_batch = _resolve_mps_attn_batch(
+                strip_batch, max(B * H, B * W), strip_elems, max_elems)
         if strip_batch > 0 and not self.training:
             attn_h = _window_attention_batched(q_h, k_h, v_h, window_batch=strip_batch)
             attn_w = _window_attention_batched(q_w, k_w, v_w, window_batch=strip_batch)
         else:
-            attn_h = F.scaled_dot_product_attention(q_h, k_h, v_h,
-                                                     dropout_p=0.0, is_causal=False)
-            attn_w = F.scaled_dot_product_attention(q_w, k_w, v_w,
-                                                     dropout_p=0.0, is_causal=False)
+            attn_h = _mps_sdpa(q_h, k_h, v_h)
+            attn_w = _mps_sdpa(q_w, k_w, v_w)
 
         # Un-strip back to (B, H, W, head_group, D) and concat heads.
         # H-group: (B·W, h_heads, H, D) → (B, W, h_heads, H, D) → (B, H, W, h_heads, D)
@@ -2117,6 +2191,11 @@ class CSwinAttention3D(nn.Module):
         B, T, H, W, C = x.shape
         h_heads, w_heads, D = self.h_heads, self.w_heads, self.head_dim
         strip_batch = int(getattr(self, 'inference_strip_batch', 0) or 0)
+        if strip_batch > 0 and not self.training and x.device.type == 'mps':
+            max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
+            strip_elems = max(h_heads * (T * H) * (T * H), w_heads * (T * W) * (T * W))
+            strip_batch = _resolve_mps_attn_batch(
+                strip_batch, max(B * H, B * W), strip_elems, max_elems)
 
         if (strip_batch > 0 and not self.training and self.qkv_dw is None
                 and max(B * H, B * W) > strip_batch):
@@ -2209,10 +2288,8 @@ class CSwinAttention3D(nn.Module):
         q_w = apply_rotary(q_w, cos_w, sin_w)
         k_w = apply_rotary(k_w, cos_w, sin_w)
 
-        attn_h = F.scaled_dot_product_attention(q_h, k_h, v_h,
-                                                 dropout_p=0.0, is_causal=False)
-        attn_w = F.scaled_dot_product_attention(q_w, k_w, v_w,
-                                                 dropout_p=0.0, is_causal=False)
+        attn_h = _mps_sdpa(q_h, k_h, v_h)
+        attn_w = _mps_sdpa(q_w, k_w, v_w)
 
         # Un-strip: H-group → (B, T, H, W, h_heads, D)
         attn_h = (attn_h.reshape(B, W, h_heads, T, H, D)
@@ -2294,8 +2371,7 @@ class FullAttention3D(nn.Module):
                 a = self.attn_gate(gate_tokens[:, start:end], a)
                 attn[:, :, start:end] = a
         else:
-            attn = F.scaled_dot_product_attention(
-                q, k, v, dropout_p=0.0, is_causal=False)
+            attn = _mps_sdpa(q, k, v)
             attn = self.attn_gate(gate_tokens, attn)
         attn = attn.transpose(1, 2).reshape(B, N, C)
         attn = self.proj(attn)
@@ -2522,6 +2598,13 @@ class FullSpatialAttention2D(nn.Module):
         k = apply_rotary(k, cos, sin)
 
         gate_tokens = x.reshape(BT, N, C)
+        if query_chunk > 0 and not self.training and x.device.type == 'mps':
+            max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
+            if max_elems > 0:
+                from .mps_attention import available as native_available
+                budget = max_elems * 4 if native_available() else max_elems
+                query_chunk = _resolve_mps_attn_batch(
+                    query_chunk, N, BT * self.num_heads * N, budget)
         native_attention = None
         if query_chunk > 0 and not self.training and N > query_chunk and x.device.type == 'mps':
             from .mps_attention import prepare
@@ -2539,8 +2622,7 @@ class FullSpatialAttention2D(nn.Module):
                 a = self.attn_gate(gate_tokens[:, start:end], a)
                 attn[:, :, start:end] = a
         else:
-            attn = F.scaled_dot_product_attention(
-                q, k, v, dropout_p=0.0, is_causal=False)
+            attn = _mps_sdpa(q, k, v)
             attn = self.attn_gate(gate_tokens, attn)
         attn = attn.transpose(1, 2).reshape(BT, N, C)
         attn = self.proj(attn)
@@ -3194,6 +3276,20 @@ class PatchifyConv(nn.Module):
                         self.conv.bias.data[:zero_init_first].zero_()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (x.device.type == "mps" and not self.training and not torch.is_grad_enabled()
+                and self.conv.kernel_size == (32, 32) and self.conv.stride == (16, 16)
+                and self.conv.padding == (8, 8) and self.conv.groups == 1
+                and self.conv.weight.dtype in (torch.float16, torch.bfloat16)):
+            b, c, h, w = x.shape
+            if h % 16 == 0 and w % 16 == 0 and (b * c * 1024 * (h // 16) * (w // 16)) <= 2**26:
+                with torch.autocast("mps", enabled=False):
+                    use_fp16 = (x.dtype == torch.float16 and self.conv.weight.dtype == torch.float16)
+                    dt = torch.float16 if use_fp16 else torch.float32
+                    out_dt = torch.float16 if use_fp16 else torch.bfloat16
+                    cols = F.unfold(x.to(dt), 32, padding=8, stride=16)
+                    bias = self.conv.bias.to(dt) if self.conv.bias is not None else None
+                    out = F.linear(cols.transpose(1, 2), self.conv.weight.flatten(1).to(dt), bias)
+                    return out.to(out_dt).transpose(1, 2).reshape(b, self.conv.out_channels, h // 16, w // 16)
         return self.conv(x)
 
 
@@ -3214,6 +3310,21 @@ class Downsample4(nn.Module):
         self.norm = LayerNorm2d(out_channels) if norm else nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (x.device.type == "mps" and not self.training and not torch.is_grad_enabled()
+                and self.conv.kernel_size == (8, 8) and self.conv.stride == (4, 4)
+                and self.conv.padding == (2, 2) and self.conv.groups == 1
+                and self.conv.weight.dtype in (torch.float16, torch.bfloat16)):
+            b, c, h, w = x.shape
+            if h % 4 == 0 and w % 4 == 0 and (b * c * 64 * (h // 4) * (w // 4)) <= 2**26:
+                with torch.autocast("mps", enabled=False):
+                    use_fp16 = (x.dtype == torch.float16 and self.conv.weight.dtype == torch.float16)
+                    dt = torch.float16 if use_fp16 else torch.float32
+                    out_dt = torch.float16 if use_fp16 else torch.bfloat16
+                    cols = F.unfold(x.to(dt), 8, padding=2, stride=4)
+                    bias = self.conv.bias.to(dt) if self.conv.bias is not None else None
+                    out = F.linear(cols.transpose(1, 2), self.conv.weight.flatten(1).to(dt), bias)
+                    y = out.to(out_dt).transpose(1, 2).reshape(b, self.conv.out_channels, h // 4, w // 4)
+                return self.norm(y)
         return self.norm(self.conv(x))
 
 
@@ -3249,7 +3360,18 @@ class Upsample4ICNR(nn.Module):
         self.norm = LayerNorm2d(out_channels) if norm else nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.proj(x)
+        if (x.device.type == "mps" and not self.training and not torch.is_grad_enabled()
+                and isinstance(self.proj, nn.Conv2d) and self.proj.kernel_size == (1, 1)
+                and self.proj.groups == 1 and self.proj.weight.dtype in (torch.float16, torch.bfloat16)):
+            with torch.autocast("mps", enabled=False):
+                use_fp16 = (x.dtype == torch.float16 and self.proj.weight.dtype == torch.float16)
+                dt = torch.float16 if use_fp16 else torch.float32
+                out_dt = torch.float16 if use_fp16 else torch.bfloat16
+                bias = self.proj.bias.to(dt) if self.proj.bias is not None else None
+                x = F.linear(x.permute(0, 2, 3, 1).to(dt), self.proj.weight.flatten(1).to(dt), bias)
+                x = x.to(out_dt).permute(0, 3, 1, 2)
+        else:
+            x = self.proj(x)
         x = F.pixel_shuffle(x, self.r)
         if self.post_smooth:
             # Residual around the zero-inited smoother: at init this is the

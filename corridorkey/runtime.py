@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -293,7 +294,39 @@ def _prepare_mps_projections(stage: torch.nn.Module) -> None:
             setattr(parent, name, proj.train(layer.training))
 
 
-def _prepare_mps_inference(model, *, bf16: bool):
+def _prepare_mps_stage_buffers(stage: torch.nn.Module, *, fuse_swiglu: bool) -> None:
+    for module in stage.modules():
+        cls = module.__class__.__name__
+        if cls == "DepthwiseSwiGLU2D" and getattr(module, "kernel_size", 0) == 7:
+            wv = module.value.weight.detach().reshape(module.dim, 49).t().contiguous()
+            wg = module.gate.weight.detach().reshape(module.dim, 49).t().contiguous()
+            module.register_buffer("_wv", wv, persistent=False)
+            module.register_buffer("_wg", wg, persistent=False)
+        elif cls == "QKVDepthwiseSpatial" and getattr(module, "kernel_size", 0) == 7:
+            c3 = 3 * module.dim
+            wp = module.dw.weight.detach().reshape(c3, 49).t().contiguous()
+            module.register_buffer("_w_packed", wp, persistent=False)
+        elif (fuse_swiglu and cls == "SwiGLU" and getattr(module, "dw", None) is None
+              and module.w_gate.weight.numel() >= 500_000):
+            w_gu = torch.cat((module.w_gate.weight.detach(), module.w_up.weight.detach()), dim=0).contiguous()
+            module.register_buffer("_w_gu", w_gu, persistent=False)
+            if module.w_gate.bias is not None and module.w_up.bias is not None:
+                b_gu = torch.cat((module.w_gate.bias.detach(), module.w_up.bias.detach()), dim=0).contiguous()
+                module.register_buffer("_b_gu", b_gu, persistent=False)
+
+
+def _convert_linear_conv_bf16(root: torch.nn.Module) -> None:
+    # Keep normalization, positional data and other parameters in FP32.
+    for module in root.modules():
+        if isinstance(module, (torch.nn.Linear, torch.nn.Conv1d, torch.nn.Conv2d,
+                               torch.nn.Conv3d, torch.nn.ConvTranspose1d,
+                               torch.nn.ConvTranspose2d, torch.nn.ConvTranspose3d)):
+            for param in module.parameters(recurse=False):
+                if param.dtype == torch.float32:
+                    param.data = param.detach().bfloat16()
+
+
+def _prepare_mps_inference(model, *, bf16: bool, fp16: bool = False):
     model.requires_grad_(False)
     # FrozenFoundations calls only the MoGe encoder. Avoid moving the
     # depth/normal prediction heads to unified GPU memory on each clip.
@@ -301,21 +334,33 @@ def _prepare_mps_inference(model, *, bf16: bool):
     for name in ("neck", "points_head", "normal_head", "mask_head", "scale_head"):
         if isinstance(getattr(moge, name, None), torch.nn.Module):
             setattr(moge, name, None)
-    if bf16:
-        # Keep normalization, positional data and other parameters in FP32.
-        for module in model.modules():
-            if isinstance(module, (torch.nn.Linear, torch.nn.Conv1d, torch.nn.Conv2d,
-                                   torch.nn.Conv3d, torch.nn.ConvTranspose1d,
-                                   torch.nn.ConvTranspose2d, torch.nn.ConvTranspose3d)):
-                for param in module.parameters(recurse=False):
-                    if param.dtype == torch.float32:
-                        param.data = param.detach().bfloat16()
+    if fp16:
+        # Keep frozen foundations on the verified BF16-weight path, and convert
+        # Stage 1 and Stage 2 directly from FP32 checkpoint weights to FP16.
+        _convert_linear_conv_bf16(model.foundations)
+        for stage in (model.stage1, model.stage2):
+            stage.half()
+            for module in stage.modules():
+                for attr in ("periods_t", "periods_h", "periods_w"):
+                    buf = getattr(module, attr, None)
+                    if isinstance(buf, torch.Tensor) and buf.dtype != torch.float32:
+                        setattr(module, attr, buf.float())
+            _prepare_mps_stage_buffers(stage, fuse_swiglu=True)
+        model._mps_stage_dtype = torch.float16
+        model._mps_optimized = True
+    elif bf16:
+        _convert_linear_conv_bf16(model)
         _prepare_mps_projections(model.stage1)
         _prepare_mps_projections(model.stage2)
+        _prepare_mps_stage_buffers(model.stage1, fuse_swiglu=False)
+        _prepare_mps_stage_buffers(model.stage2, fuse_swiglu=False)
+        model._mps_stage_dtype = None
+        model._mps_optimized = True
 
 
 def load_model(paths: RuntimePaths, device: str = "cuda", *,
-               mps_fast_load=False, mps_bf16=False, mps_fast_reconstruction=False) -> CorridorKeyV3:
+               mps_fast_load=False, mps_bf16=False, mps_fp16=False,
+               mps_fast_reconstruction=False) -> CorridorKeyV3:
     paths.validate()
     prepare_runtime_environment(paths)
     ckpt = load_runtime_checkpoint(paths.weights)
@@ -327,10 +372,12 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
     cfg["rvm_ckpt"] = str(paths.rvm_ckpt)
     cfg["foundation_stats_path"] = str(paths.foundation_stats)
     cfg["gradient_checkpoint"] = False
-    mps_bf16 = mps_bf16 or mps_fast_reconstruction
-    optimize = torch.device(device).type == "mps" and (mps_fast_load or mps_bf16)
+    is_mps = torch.device(device).type == "mps"
+    mps_fp16 = bool(mps_fp16) and is_mps
+    mps_bf16 = (bool(mps_bf16) or bool(mps_fast_reconstruction)) and not mps_fp16
+    optimize = is_mps and (mps_fast_load or mps_bf16 or mps_fp16)
     # Convert foundations on CPU before phase 1 transfers them to Metal.
-    cfg["checkpoint_init"] = optimize and mps_bf16
+    cfg["checkpoint_init"] = optimize and (mps_bf16 or mps_fp16)
     cfg["device"] = "cpu" if cfg["checkpoint_init"] else device
     cfg["stage1_recurrent_64_sites"] = ()
 
@@ -353,8 +400,8 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
     model.eval()
     del ckpt
     if optimize:
-        _prepare_mps_inference(model, bf16=mps_bf16)
-        if mps_fast_reconstruction:
+        _prepare_mps_inference(model, bf16=mps_bf16, fp16=mps_fp16)
+        if mps_fast_reconstruction or mps_fp16:
             model.stage2.fast_reconstruction = _supports_patch_projection(model.stage2.depatchify)
             if model.stage2.fast_reconstruction:
                 print("  Fast MPS reconstruction enabled", flush=True)
@@ -366,19 +413,31 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
 def configure_low_vram_inference(model, cfg: InferenceConfig):
     model.stage1.low_vram_enc_frame_chunk = max(0, int(cfg.low_vram_enc_frame_chunk))
     spatial_batches = model_device(model).type == "mps"
+    mps_optimized = spatial_batches and bool(getattr(model, "_mps_optimized", False))
     if spatial_batches and native_attention_available():
-        print("  Native MPSGraph attention enabled for chunked full-spatial layers", flush=True)
+        print("  Native MPSGraph attention enabled for Metal layers", flush=True)
+    # Allow optimized MPS runs to widen tiny window/strip/query chunks while
+    # keeping PyTorch SDPA's materialized attention matrix bounded (64M elems =
+    # 128 MiB in FP16/BF16, safe at 4K). Native MPSGraph SDPA gets 4x because
+    # it fuses softmax without materializing the full N x N matrix.
+    max_attn_elems = 67_108_864 if mps_optimized else 0
     for module in model.modules():
         name = module.__class__.__name__
         if name in ("SwiGLU", "FusionLinSwiglu"):
             module.inference_chunk_tokens = max(0, int(cfg.low_vram_mlp_chunk_tokens))
         if name == "SwinAttention3D" or (spatial_batches and name == "SwinAttention2D"):
             module.inference_window_batch = max(0, int(cfg.low_vram_swin_window_batch))
+            if max_attn_elems:
+                module.inference_max_attn_elems = max_attn_elems
         if name == "CSwinAttention3D" or (spatial_batches and name == "CSwinAttention2D"):
             module.inference_strip_batch = max(0, int(cfg.low_vram_swin_window_batch))
+            if max_attn_elems:
+                module.inference_max_attn_elems = max_attn_elems
         if name in ("FullSpatialAttention2D", "FullAttention3D"):
             module.inference_query_chunk_tokens = max(
                 0, int(cfg.low_vram_full_attn_query_chunk_tokens))
+            if max_attn_elems:
+                module.inference_max_attn_elems = max_attn_elems
 
 
 def _build_foundation_inputs(rgb_bt: torch.Tensor):
@@ -535,7 +594,8 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                        foundation_paths,
                        carry_hint_from_aux: bool,
                        carry_hint_quality: float,
-                       on_baton_frames):
+                       on_baton_frames,
+                       cached_model_frames: list | None = None):
     device = next(model.stage1.parameters()).device
     T_all = int(meta["num_frames"])
     H, W = meta["shape_hw"]
@@ -609,7 +669,12 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
             if on_baton_frames is not None:
                 for j, t_abs in enumerate(range(t0, t1)):
                     stage2_frame_cache[t_abs] = model_chunk[j]
+            elif cached_model_frames is not None:
+                for j, t_abs in enumerate(range(t0, t1)):
+                    if cached_model_frames[t_abs] is None:
+                        cached_model_frames[t_abs] = model_chunk[j]
 
+            stage_dtype = getattr(model, "_mps_stage_dtype", None) if device.type == "mps" else None
             rgb_c = model_chunk.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
             hint_c = hint_cpu.to(device, non_blocking=device.type == "cuda")
             hint_quality_c = hint_quality_cpu.to(device, non_blocking=device.type == "cuda")
@@ -633,14 +698,28 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
             if rvm_map is not None:
                 rvm_feat = torch.from_numpy(np.asarray(rvm_map[t0:t1]).copy())
                 rvm_feat = rvm_feat.unsqueeze(0).to(device, non_blocking=device.type == "cuda").float()
-            with torch.autocast(device.type, dtype=torch.bfloat16):
+            need_aux = bool(carry_hint_from_aux and overlap > 0 and i + 1 < len(starts))
+            if stage_dtype == torch.float16:
+                rgb_c = rgb_c.half()
+                hint_c = hint_c.half()
+                hint_quality_c = hint_quality_c.half()
+                moge_feat = moge_feat.half()
+                cradio_feat = cradio_feat.half()
+                if rvm_feat is not None:
+                    rvm_feat = rvm_feat.half()
+                stage1_ctx = nullcontext()
+            else:
+                stage1_ctx = torch.autocast(device.type, dtype=torch.bfloat16)
+            with stage1_ctx:
                 s1 = model.stage1(
                     rgb_c, hint_c, moge_feat, cradio_feat=cradio_feat,
                     rvm_feat=rvm_feat, t_stride=1.0,
                     hint_quality=hint_quality_c,
+                    compute_aux=need_aux,
+                    compute_bottleneck=False,
                 )
             baton_gpu = s1["baton"][0].float()
-            if carry_hint_from_aux:
+            if need_aux and s1.get("aux") is not None:
                 aux_alpha = s1["aux"][0, :, 0:1].float()
                 aux_full = F.interpolate(
                     aux_alpha, size=(H, W), mode="bilinear",
@@ -973,9 +1052,13 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             rvm_feat_path = None
         foundation_paths = None
         if cfg.low_vram:
+            foundation_chunk = max(1, int(cfg.low_vram_foundation_chunk))
+            if (device.type == "mps" and getattr(model, "_mps_optimized", False)
+                    and H * W <= 1280 * 768):
+                foundation_chunk = max(foundation_chunk, 4)
             foundation_paths = precompute_foundations_to_memmap(
                 model, input_path, meta, foundation_prefix,
-                chunk=max(1, int(cfg.low_vram_foundation_chunk)),
+                chunk=foundation_chunk,
                 reader_kind=reader_kind)
             model.foundations.cpu()
             model.stage2.cpu()
@@ -988,6 +1071,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
 
         stage2_batch = max(1, int(cfg.stage2_batch))
 
+        stage_dtype = getattr(model, "_mps_stage_dtype", None) if device.type == "mps" else None
+
         def write_prediction_batches(items):
             device = next(model.stage2.parameters()).device
             for offset in range(0, len(items), stage2_batch):
@@ -996,8 +1081,15 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 rgb_t = rgb_t.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
                 baton_np = np.stack([item[1] for item in sub], axis=0)
                 baton_t = torch.from_numpy(baton_np).unsqueeze(0)
-                baton_t = baton_t.to(device, non_blocking=device.type == "cuda").float()
-                with torch.inference_mode(), torch.autocast(device.type, dtype=torch.bfloat16):
+                baton_t = baton_t.to(device, non_blocking=device.type == "cuda")
+                if stage_dtype == torch.float16:
+                    rgb_t = rgb_t.half()
+                    baton_t = baton_t.half()
+                    stage2_ctx = nullcontext()
+                else:
+                    baton_t = baton_t.float()
+                    stage2_ctx = torch.autocast(device.type, dtype=torch.bfloat16)
+                with torch.inference_mode(), stage2_ctx:
                     logits = model.stage2(rgb_t, baton_t)
                     if isinstance(logits, tuple):
                         logits = logits[0]
@@ -1007,6 +1099,12 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 for name, frames in rendered.items():
                     writers[name].write_many(frames)
                 del logits, baton_t, rgb_t, baton_np, rendered
+
+        cached_model_frames = None
+        if (cfg.low_vram and device.type == "mps"
+                and getattr(model, "_mps_optimized", False)
+                and T_all * 3 * H * W * 2 <= 256 * 1024 * 1024):
+            cached_model_frames = [None] * T_all
 
         hann_stage1_stream(
             model, input_path, meta, reader_cls=reader_cls,
@@ -1018,27 +1116,40 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             rvm_path=rvm_feat_path, foundation_paths=foundation_paths,
             carry_hint_from_aux=cfg.carry_hint,
             carry_hint_quality=cfg.carry_hint_quality,
-            on_baton_frames=None if cfg.low_vram else write_prediction_batches)
+            on_baton_frames=None if cfg.low_vram else write_prediction_batches,
+            cached_model_frames=cached_model_frames)
 
         if cfg.low_vram:
             _phase2_setup(model)
             baton = np.memmap(
                 baton_path, dtype=np.float16, mode="r",
                 shape=(T_all, model.stage1.d_16, H // 16, W // 16))
-            reader = reader_cls(input_path, meta)
+            use_cached = cached_model_frames is not None and all(f is not None for f in cached_model_frames)
+            reader = None if use_cached else reader_cls(input_path, meta)
             try:
                 for t0 in range(0, T_all, stage2_batch):
                     t1 = min(T_all, t0 + stage2_batch)
-                    model_chunk, _display_chunk, _review_chunk = reader.window(t0, t1)
-                    items = [
-                        (t, np.asarray(baton[t]).copy(), model_chunk[t - t0])
-                        for t in range(t0, t1)
-                    ]
-                    write_prediction_batches(items)
-                    del model_chunk, _display_chunk, _review_chunk, items
+                    if use_cached:
+                        items = [
+                            (t, np.asarray(baton[t]).copy(), cached_model_frames[t])
+                            for t in range(t0, t1)
+                        ]
+                        write_prediction_batches(items)
+                        for t in range(t0, t1):
+                            cached_model_frames[t] = None
+                        del items
+                    else:
+                        model_chunk, _display_chunk, _review_chunk = reader.window(t0, t1)
+                        items = [
+                            (t, np.asarray(baton[t]).copy(), model_chunk[t - t0])
+                            for t in range(t0, t1)
+                        ]
+                        write_prediction_batches(items)
+                        del model_chunk, _display_chunk, _review_chunk, items
             finally:
-                reader.close()
-                del baton
+                if reader is not None:
+                    reader.close()
+                del baton, cached_model_frames
     finally:
         for writer in writers.values():
             writer.release()
