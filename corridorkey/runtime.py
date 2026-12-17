@@ -339,12 +339,15 @@ def _prepare_mps_inference(model, *, bf16: bool, fp16: bool = False):
         # Stage 1 and Stage 2 directly from FP32 checkpoint weights to FP16.
         _convert_linear_conv_bf16(model.foundations)
         for stage in (model.stage1, model.stage2):
+            saved_periods = [
+                (module, attr, buf.detach().clone())
+                for module in stage.modules()
+                for attr in ("periods_t", "periods_h", "periods_w")
+                if isinstance((buf := getattr(module, attr, None)), torch.Tensor)
+            ]
             stage.half()
-            for module in stage.modules():
-                for attr in ("periods_t", "periods_h", "periods_w"):
-                    buf = getattr(module, attr, None)
-                    if isinstance(buf, torch.Tensor) and buf.dtype != torch.float32:
-                        setattr(module, attr, buf.float())
+            for module, attr, buf in saved_periods:
+                module.register_buffer(attr, buf.float(), persistent=False)
             _prepare_mps_stage_buffers(stage, fuse_swiglu=True)
         model._mps_stage_dtype = torch.float16
         model._mps_optimized = True
@@ -672,7 +675,8 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
             elif cached_model_frames is not None:
                 for j, t_abs in enumerate(range(t0, t1)):
                     if cached_model_frames[t_abs] is None:
-                        cached_model_frames[t_abs] = model_chunk[j]
+                        # Clone so overlapping chunks do not keep their full tensor storage alive.
+                        cached_model_frames[t_abs] = model_chunk[j].clone()
 
             stage_dtype = getattr(model, "_mps_stage_dtype", None) if device.type == "mps" else None
             rgb_c = model_chunk.unsqueeze(0).to(device, non_blocking=device.type == "cuda")

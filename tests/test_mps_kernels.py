@@ -142,7 +142,9 @@ def test_prepare_mps_fp16_preserves_state_dict_and_rope_periods():
     model.stage1 = nn.Module()
     model.stage1.mlp = blocks.SwiGLU(512, mult=2.0)
     model.stage1.dw = blocks.DepthwiseSwiGLU2D(16, kernel_size=7)
-    model.stage1.rope = RoPE2D(64)
+    model.stage1.rope = RoPE2D(80)
+    expected_periods_h = model.stage1.rope.periods_h.clone()
+    expected_periods_w = model.stage1.rope.periods_w.clone()
     model.stage2 = nn.Sequential(blocks.QKVDepthwiseSpatial(16, kernel_size=7))
     before_keys = set(model.state_dict().keys())
 
@@ -156,6 +158,8 @@ def test_prepare_mps_fp16_preserves_state_dict_and_rope_periods():
     assert hasattr(model.stage1.mlp, "_w_gu") and model.stage1.mlp._w_gu.dtype == torch.float16
     assert hasattr(model.stage1.dw, "_wv") and hasattr(model.stage2[0], "_w_packed")
     assert model.stage1.rope.periods_h.dtype == torch.float32
+    assert torch.equal(model.stage1.rope.periods_h, expected_periods_h)
+    assert torch.equal(model.stage1.rope.periods_w, expected_periods_w)
 
 
 def test_async_mps_attention_matches_reference():
@@ -189,3 +193,59 @@ def test_full_spatial_keeps_query_chunk_without_native_attention(monkeypatch):
     with torch.inference_mode():
         attn(x)
     assert seen_q_lens == [8, 8]
+
+
+def test_cached_model_frames_does_not_retain_full_overlapping_chunk(tmp_path):
+    from corridorkey.runtime import hann_stage1_stream
+
+    class DummyStage1(nn.Module):
+        d_16 = 4
+        cradio_dim = 4
+
+        def __init__(self):
+            super().__init__()
+            self.p = nn.Parameter(torch.zeros(1))
+
+        def forward(self, rgb, hint, moge, **kwargs):
+            b, t, _, h, w = rgb.shape
+            return {"baton": torch.zeros(b, t, 4, h // 16, w // 16, device=rgb.device), "aux": None, "bottleneck": None}
+
+    class DummyReader:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def window(self, t0, t1):
+            tc = t1 - t0
+            mc = torch.arange(tc * 3 * 16 * 16, dtype=torch.bfloat16).reshape(tc, 3, 16, 16) + t0
+            return mc, mc, mc
+
+        def close(self):
+            pass
+
+    model = nn.Module()
+    model.stage1 = DummyStage1()
+    model.foundations = nn.Module()
+    model.foundations.rvm = None
+    moge_path = tmp_path / "moge.f32"
+    cradio_path = tmp_path / "cradio.f32"
+    import numpy as np
+    for p in (moge_path, cradio_path):
+        mm = np.memmap(p, dtype=np.float32, mode="w+", shape=(6, 4, 1, 1))
+        mm.flush()
+        del mm
+    meta = {"num_frames": 6, "shape_hw": (16, 16)}
+    cache = [None] * 6
+    hann_stage1_stream(
+        model, "unused", meta, reader_cls=DummyReader, reader_kind="frame_dir",
+        chunk=4, stride=2, baton_path=tmp_path / "baton.f16",
+        initial_hint=None, initial_hint_quality=0.95,
+        full_hint_video_path=None, full_hint_quality=0.95,
+        rvm_path=None, foundation_paths={
+            "moge": str(moge_path), "moge_shape": (6, 4, 1, 1),
+            "cradio": str(cradio_path), "cradio_shape": (6, 4, 1, 1),
+        },
+        carry_hint_from_aux=False, carry_hint_quality=0.95,
+        on_baton_frames=None, cached_model_frames=cache,
+    )
+    frame_bytes = 3 * 16 * 16 * 2
+    assert all(f is not None and f.untyped_storage().nbytes() == frame_bytes for f in cache)
