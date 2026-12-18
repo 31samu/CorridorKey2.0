@@ -220,7 +220,7 @@ def load_safetensors_streaming(
             scratch_mv = memoryview(scratch_u8.numpy())
         return scratch_u8, scratch_mv
 
-    fd = os.open(str(path), os.O_RDONLY)
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
     try:
         if use_nocache and sys.platform == "darwin":
             try:

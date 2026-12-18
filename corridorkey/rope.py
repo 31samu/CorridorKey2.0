@@ -126,6 +126,10 @@ class _RopeAugBase(nn.Module):
         self._aug_rescale_log: Optional[float] = None
         self._eval_cache: dict = {}
 
+    def _apply(self, fn):
+        self._eval_cache.clear()
+        return super()._apply(fn)
+
     def refresh_augs(self, device=None, force_eval: bool = False) -> None:
         """Call at the start of each model forward during training; clears
         the aug state (identity) during eval."""

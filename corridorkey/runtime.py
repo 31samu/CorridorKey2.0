@@ -654,6 +654,17 @@ def _next_or_none(iterator):
         return None
 
 
+def _close_memmap(arr) -> None:
+    if arr is None:
+        return
+    mm = getattr(arr, "_mmap", None)
+    if mm is not None:
+        try:
+            mm.close()
+        except OSError:
+            pass
+
+
 @torch.no_grad()
 def precompute_rvm_to_memmap(model, source, meta, rvm_path: Path,
                              *, chunk: int, reader_kind: str):
@@ -668,36 +679,39 @@ def precompute_rvm_to_memmap(model, source, meta, rvm_path: Path,
           f"input={W_e}x{H_e}, grid={w_e}x{h_e}")
     out = np.memmap(rvm_path, dtype=np.float16, mode="w+",
                     shape=(T_all, D, h_e, w_e))
-    mean = model.foundations.rvm_mean.view(1, 1, -1, 1, 1).float().cpu()
-    std = model.foundations.rvm_std.view(1, 1, -1, 1, 1).float().cpu().clamp(min=1e-6)
-    if reader_kind == "video":
-        chunks = iter_video_frame_chunks(str(source), meta, chunk_size=chunk, need_model=False)
-    else:
-        chunks = iter_frame_dir_chunks(str(source), meta, chunk_size=chunk, need_model=False)
-    state = None
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(_next_or_none, chunks)
-        while True:
-            item = future.result()
-            if item is None:
-                break
+    try:
+        mean = model.foundations.rvm_mean.view(1, 1, -1, 1, 1).float().cpu()
+        std = model.foundations.rvm_std.view(1, 1, -1, 1, 1).float().cpu().clamp(min=1e-6)
+        if reader_kind == "video":
+            chunks = iter_video_frame_chunks(str(source), meta, chunk_size=chunk, need_model=False)
+        else:
+            chunks = iter_frame_dir_chunks(str(source), meta, chunk_size=chunk, need_model=False)
+        state = None
+        with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(_next_or_none, chunks)
-            t0, _model, display = item
-            Tc = display.shape[0]
-            # Keep Metal uploads synchronous. Asynchronous transfers produced
-            # non-finite output pixels in end-to-end inference tests.
-            rgb = display.unsqueeze(0).to(device, non_blocking=device.type == "cuda").float()
-            rgb_rvm = F.interpolate(
-                rgb.reshape(Tc, 3, H, W), size=(H_e, W_e),
-                mode="bilinear", align_corners=False,
-            ).reshape(1, Tc, 3, H_e, W_e).clamp(0.0, 1.0)
-            with torch.autocast(device.type, dtype=torch.bfloat16):
-                feats, state = model.foundations.rvm(rgb_rvm, state=state)
-            feats_cpu = (feats.float().cpu() - mean) / std
-            out[t0:t0 + Tc] = feats_cpu[0].numpy().astype(np.float16)
-            del rgb, rgb_rvm, feats, feats_cpu, display
-    out.flush()
-    del out
+            while True:
+                item = future.result()
+                if item is None:
+                    break
+                future = pool.submit(_next_or_none, chunks)
+                t0, _model, display = item
+                Tc = display.shape[0]
+                # Keep Metal uploads synchronous. Asynchronous transfers produced
+                # non-finite output pixels in end-to-end inference tests.
+                rgb = display.unsqueeze(0).to(device, non_blocking=device.type == "cuda").float()
+                rgb_rvm = F.interpolate(
+                    rgb.reshape(Tc, 3, H, W), size=(H_e, W_e),
+                    mode="bilinear", align_corners=False,
+                ).reshape(1, Tc, 3, H_e, W_e).clamp(0.0, 1.0)
+                with torch.autocast(device.type, dtype=torch.bfloat16):
+                    feats, state = model.foundations.rvm(rgb_rvm, state=state)
+                feats_cpu = (feats.float().cpu() - mean) / std
+                out[t0:t0 + Tc] = feats_cpu[0].numpy().astype(np.float16)
+                del rgb, rgb_rvm, feats, feats_cpu, display
+        out.flush()
+    finally:
+        _close_memmap(out)
+        del out
     empty_cache(device)
 
 
@@ -716,44 +730,48 @@ def precompute_foundations_to_memmap(model, source, meta, prefix: Path,
         "moge": str(prefix) + "_moge.f32",
         "moge_shape": (T_all, C_moge, h64, w64),
     }
-    moge_out = np.memmap(paths["moge"], dtype=np.float32, mode="w+",
-                         shape=paths["moge_shape"])
+    moge_out = None
     cradio_out = None
-    if C_cradio > 0:
-        paths["cradio"] = str(prefix) + "_cradio.f32"
-        paths["cradio_shape"] = (T_all, C_cradio, h64, w64)
-        cradio_out = np.memmap(paths["cradio"], dtype=np.float32, mode="w+",
-                               shape=paths["cradio_shape"])
-    print(f"    frozen VFM prepass: T={T_all}, grid={w64}x{h64}, chunk={chunk}")
-    if reader_kind == "video":
-        chunks = iter_video_frame_chunks(str(source), meta, chunk_size=chunk, need_model=False)
-    else:
-        chunks = iter_frame_dir_chunks(str(source), meta, chunk_size=chunk, need_model=False)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(_next_or_none, chunks)
-        while True:
-            item = future.result()
-            if item is None:
-                break
+    try:
+        moge_out = np.memmap(paths["moge"], dtype=np.float32, mode="w+",
+                             shape=paths["moge_shape"])
+        if C_cradio > 0:
+            paths["cradio"] = str(prefix) + "_cradio.f32"
+            paths["cradio_shape"] = (T_all, C_cradio, h64, w64)
+            cradio_out = np.memmap(paths["cradio"], dtype=np.float32, mode="w+",
+                                   shape=paths["cradio_shape"])
+        print(f"    frozen VFM prepass: T={T_all}, grid={w64}x{h64}, chunk={chunk}")
+        if reader_kind == "video":
+            chunks = iter_video_frame_chunks(str(source), meta, chunk_size=chunk, need_model=False)
+        else:
+            chunks = iter_frame_dir_chunks(str(source), meta, chunk_size=chunk, need_model=False)
+        with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(_next_or_none, chunks)
-            t0, _model, display = item
-            Tc = display.shape[0]
-            rgb = display.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
-            rgb_radio, rgb_moge = _build_foundation_inputs(rgb)
-            with torch.autocast(device.type, dtype=torch.bfloat16):
-                ff = model.foundations(
-                    rgb_cradio=rgb_radio.reshape(Tc, 3, *rgb_radio.shape[-2:]),
-                    rgb_moge=rgb_moge.reshape(Tc, 3, *rgb_moge.shape[-2:]),
-                )
-            moge_out[t0:t0 + Tc] = ff["moge"].float().cpu().numpy()
-            if cradio_out is not None:
-                cradio_out[t0:t0 + Tc] = ff["cradio"].float().cpu().numpy()
-            del rgb, rgb_radio, rgb_moge, ff, display
-    moge_out.flush()
-    del moge_out
-    if cradio_out is not None:
-        cradio_out.flush()
-        del cradio_out
+            while True:
+                item = future.result()
+                if item is None:
+                    break
+                future = pool.submit(_next_or_none, chunks)
+                t0, _model, display = item
+                Tc = display.shape[0]
+                rgb = display.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
+                rgb_radio, rgb_moge = _build_foundation_inputs(rgb)
+                with torch.autocast(device.type, dtype=torch.bfloat16):
+                    ff = model.foundations(
+                        rgb_cradio=rgb_radio.reshape(Tc, 3, *rgb_radio.shape[-2:]),
+                        rgb_moge=rgb_moge.reshape(Tc, 3, *rgb_moge.shape[-2:]),
+                    )
+                moge_out[t0:t0 + Tc] = ff["moge"].float().cpu().numpy()
+                if cradio_out is not None:
+                    cradio_out[t0:t0 + Tc] = ff["cradio"].float().cpu().numpy()
+                del rgb, rgb_radio, rgb_moge, ff, display
+        moge_out.flush()
+        if cradio_out is not None:
+            cradio_out.flush()
+    finally:
+        _close_memmap(moge_out)
+        _close_memmap(cradio_out)
+        del moge_out, cradio_out
     empty_cache(device)
     return paths
 
@@ -816,30 +834,10 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
     h16, w16 = H // 16, W // 16
     starts = window_starts(T_all, chunk, stride)
     overlap = max(0, chunk - stride)
-    baton_fp16 = None
-    if on_baton_frames is None:
-        baton_fp16 = np.memmap(baton_path, dtype=np.float16, mode="w+",
-                               shape=(T_all, d_16, h16, w16))
+    baton_fp16 = rvm_map = cradio_map = moge_map = None
+    reader = hint_reader = None
     live_acc = {}
     live_w = {}
-    print(f"    Hann stage1: chunk={chunk}, stride={stride}, "
-          f"windows={len(starts)}, baton_grid={w16}x{h16}")
-
-    rvm_map = None
-    if rvm_path is not None:
-        D = rvm_dim if rvm_dim is not None else model.foundations.rvm.embed_dim
-        rvm_map = np.memmap(rvm_path, dtype=np.float16, mode="r",
-                            shape=(T_all, D, H // 64, W // 64))
-    cradio_map = moge_map = None
-    if foundation_paths is not None:
-        moge_map = np.memmap(foundation_paths["moge"], dtype=np.float32,
-                             mode="r", shape=tuple(foundation_paths["moge_shape"]))
-        if model.stage1.cradio_dim > 0:
-            cradio_map = np.memmap(foundation_paths["cradio"], dtype=np.float32,
-                                   mode="r", shape=tuple(foundation_paths["cradio_shape"]))
-
-    reader = reader_cls(str(source), meta)
-    hint_reader = make_hint_reader(full_hint_video_path, meta)
     carry_cache = {}
     stage2_frame_cache = {}
 
@@ -856,6 +854,25 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
             on_baton_frames(ready)
 
     try:
+        if on_baton_frames is None:
+            baton_fp16 = np.memmap(baton_path, dtype=np.float16, mode="w+",
+                                   shape=(T_all, d_16, h16, w16))
+        print(f"    Hann stage1: chunk={chunk}, stride={stride}, "
+              f"windows={len(starts)}, baton_grid={w16}x{h16}")
+
+        if rvm_path is not None:
+            D = rvm_dim if rvm_dim is not None else model.foundations.rvm.embed_dim
+            rvm_map = np.memmap(rvm_path, dtype=np.float16, mode="r",
+                                shape=(T_all, D, H // 64, W // 64))
+        if foundation_paths is not None:
+            moge_map = np.memmap(foundation_paths["moge"], dtype=np.float32,
+                                 mode="r", shape=tuple(foundation_paths["moge_shape"]))
+            if model.stage1.cradio_dim > 0:
+                cradio_map = np.memmap(foundation_paths["cradio"], dtype=np.float32,
+                                       mode="r", shape=tuple(foundation_paths["cradio_shape"]))
+
+        reader = reader_cls(str(source), meta)
+        hint_reader = make_hint_reader(full_hint_video_path, meta)
         for i, t0 in enumerate(starts):
             t1 = min(t0 + chunk, T_all)
             Tc = t1 - t0
@@ -968,13 +985,16 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
             print(f"      window {i + 1}/{len(starts)} [{t0}:{t1}]", flush=True)
         synchronize(device)
         flush_before(T_all + 1)
+        if baton_fp16 is not None:
+            baton_fp16.flush()
     finally:
-        reader.close()
+        if reader is not None:
+            reader.close()
         if hint_reader is not None:
             hint_reader.close()
+        for mm in (baton_fp16, rvm_map, cradio_map, moge_map):
+            _close_memmap(mm)
 
-    if baton_fp16 is not None:
-        baton_fp16.flush()
     del baton_fp16, live_acc, live_w, rvm_map, cradio_map, moge_map
     empty_cache(device)
 
@@ -1372,6 +1392,7 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             finally:
                 if reader is not None:
                     reader.close()
+                _close_memmap(baton)
                 del baton, cached_model_frames
     finally:
         for writer in writers.values():

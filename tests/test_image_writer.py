@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from corridorkey import video_io
 from corridorkey.video_io import ImageSequenceWriter, cv2
 
 
@@ -60,3 +61,30 @@ def test_compact_png_precision(tmp_path, channels):
     if channels in (1, 4):
         np.testing.assert_array_equal(data[..., -1], np.rint(clipped * 65535))
     np.testing.assert_array_equal(frame, np.repeat(ramp, channels, axis=2))
+
+
+def test_windows_unicode_image_io(tmp_path, monkeypatch):
+    folder = tmp_path / "shot_äöü"
+    folder.mkdir()
+    monkeypatch.setattr(video_io.sys, "platform", "win32")
+    monkeypatch.setattr(cv2, "imread", lambda *args: (_ for _ in ()).throw(AssertionError("cv2.imread")))
+    monkeypatch.setattr(cv2, "imwrite", lambda *args: (_ for _ in ()).throw(AssertionError("cv2.imwrite")))
+    frame = np.full((8, 12, 4), [-0.25, 0.5, 2.0, 0.75], dtype=np.float32)
+    writer = ImageSequenceWriter(folder, 24, (12, 8), channels=4, dtype="half", compression="zip")
+    writer.write(frame)
+    writer.release()
+    out_exr = folder / "frame_000000.exr"
+    loaded = video_io.imread_unicode(out_exr, cv2.IMREAD_UNCHANGED)
+    np.testing.assert_array_equal(loaded, frame.astype(np.float16).astype(np.float32))
+    out_png = folder / "hint_äöü.png"
+    hint = np.full((8, 12, 3), 32768, dtype=np.uint16)
+    assert video_io.imwrite_unicode(out_png, hint, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    np.testing.assert_array_equal(video_io.imread_unicode(out_png, cv2.IMREAD_UNCHANGED), hint)
+    assert video_io.imread_unicode(folder / "missing_äöü.png") is None
+
+
+def test_safe_remove_tolerates_permission_error(tmp_path, monkeypatch):
+    target = tmp_path / "locked.f16"
+    target.write_bytes(b"data")
+    monkeypatch.setattr(video_io.os, "remove", lambda *args: (_ for _ in ()).throw(PermissionError("in use")))
+    video_io.safe_remove(target)

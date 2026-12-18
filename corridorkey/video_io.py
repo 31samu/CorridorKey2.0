@@ -6,6 +6,7 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +45,39 @@ def safe_remove(path: str | os.PathLike | None) -> None:
         os.remove(path)
     except FileNotFoundError:
         pass
+    except PermissionError as exc:
+        print(f"[WARNING] Could not remove {path}: {exc}", flush=True)
+
+
+def imread_unicode(path: str | os.PathLike, flags: int = cv2.IMREAD_UNCHANGED):
+    path_str = str(path)
+    if sys.platform == "win32" and not path_str.isascii():
+        try:
+            data = Path(path_str).read_bytes()
+        except OSError:
+            return None
+        if not data:
+            return None
+        return cv2.imdecode(np.frombuffer(data, dtype=np.uint8), flags)
+    return cv2.imread(path_str, flags)
+
+
+def imwrite_unicode(path: str | os.PathLike, image: np.ndarray, params=None) -> bool:
+    path_str = str(path)
+    if sys.platform == "win32" and not path_str.isascii():
+        ext = Path(path_str).suffix
+        if not ext:
+            return False
+        ok, encoded = cv2.imencode(ext, image, [] if params is None else params)
+        if not ok:
+            return False
+        try:
+            with open(path_str, "wb") as f:
+                f.write(encoded)
+        except OSError:
+            return False
+        return True
+    return bool(cv2.imwrite(path_str, image, [] if params is None else params))
 
 
 def none_path(path: str | None) -> str | None:
@@ -126,7 +160,7 @@ def crop_model_chw_to_output(x: np.ndarray, model_native_hw, pad, output_hw):
 def read_image_rgb(path: str | os.PathLike):
     path = str(path)
     if path.lower().endswith(".exr"):
-        img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+        img = imread_unicode(path, cv2.IMREAD_UNCHANGED)
         if img is None:
             raise FileNotFoundError(path)
         img = img.astype(np.float32, copy=False)
@@ -135,14 +169,14 @@ def read_image_rgb(path: str | os.PathLike):
         if img.ndim == 3:
             img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         return img
-    img = cv2.imread(path, cv2.IMREAD_COLOR)
+    img = imread_unicode(path, cv2.IMREAD_COLOR)
     if img is None:
         raise FileNotFoundError(path)
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
 
 
 def read_hint_image(path: str | os.PathLike) -> np.ndarray:
-    img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    img = imread_unicode(path, cv2.IMREAD_UNCHANGED)
     if img is None:
         raise FileNotFoundError(path)
     if img.dtype == np.uint8:
@@ -558,7 +592,7 @@ class SequentialHintFrameDirWindowReader:
 
     def _read_until(self, t_end: int):
         while self.next_t < t_end:
-            frame = cv2.imread(self.paths[self.next_t], cv2.IMREAD_UNCHANGED)
+            frame = imread_unicode(self.paths[self.next_t], cv2.IMREAD_UNCHANGED)
             self.cache[self.next_t] = preprocess_hint_frame(frame, self.meta)
             self.next_t += 1
 
@@ -759,7 +793,7 @@ class ImageSequenceWriter:
                             rgb = frame[..., :3]
                             rgb[:] = np.rint(rgb * 1023) / 1023
                         frame = np.rint(frame * 65535).astype(np.uint16)
-                    if not cv2.imwrite(out_path, frame, self.imwrite_params):
+                    if not imwrite_unicode(out_path, frame, self.imwrite_params):
                         raise RuntimeError(f"cv2.imwrite failed: {out_path}")
                 self.q.task_done()
         except Exception as exc:
