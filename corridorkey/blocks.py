@@ -1480,6 +1480,18 @@ class HaloAttention2D(nn.Module):
         return out
 
 
+def _pad_swin3d(x: torch.Tensor, pad_h: int, pad_w: int) -> torch.Tensor:
+    """Zero-pad the spatial dimensions of a BTHWC window grid."""
+    if x.device.type != "mps" or pad_w or not pad_h:
+        return F.pad(x, (0, 0, 0, pad_w, 0, pad_h))
+    # Height-only MPS padding can corrupt valid rows on large grids, e.g.
+    # (1, 1, 136, 240, 512) padded to 144 rows on M1 / macOS 26.7.2.
+    b, t, h, w, c = x.shape
+    out = x.new_zeros((b, t, h + pad_h, w, c))
+    out[:, :, :h].copy_(x)
+    return out
+
+
 class SwinAttention3D(nn.Module):
     """3D Swin window attention with 3D RoPE on Q, K.
 
@@ -1548,8 +1560,7 @@ class SwinAttention3D(nn.Module):
         has_pad = pad_h != 0 or pad_w != 0
         x_orig = x
         if has_pad and self.qkv_dw is None:
-            # F.pad order for (B, T, H, W, C): (C_l, C_r, W_l, W_r, H_l, H_r)
-            x = F.pad(x, (0, 0, 0, pad_w, 0, pad_h))
+            x = _pad_swin3d(x, pad_h, pad_w)
         Hp, Wp = H + pad_h, W + pad_w
 
         N = T_w * H_w * W_w
@@ -1646,7 +1657,7 @@ class SwinAttention3D(nn.Module):
         if use_lazy_window_path:
             gate_src = x_orig
             if has_pad:
-                gate_src = F.pad(gate_src, (0, 0, 0, pad_w, 0, pad_h))
+                gate_src = _pad_swin3d(gate_src, pad_h, pad_w)
             qkv_grid = None
             if self.qkv_dw is not None:
                 frame_chunk = int(
@@ -1657,7 +1668,7 @@ class SwinAttention3D(nn.Module):
                     y = self.qkv.qkv(x_orig[:, t_start:t_end])
                     y = self.qkv_dw(y)
                     if has_pad:
-                        y = F.pad(y, (0, 0, 0, pad_w, 0, pad_h))
+                        y = _pad_swin3d(y, pad_h, pad_w)
                     if qkv_grid is None:
                         qkv_grid = y.new_empty(B, T_w, Hp, Wp, 3 * C)
                     qkv_grid[:, t_start:t_end] = y
@@ -1692,13 +1703,13 @@ class SwinAttention3D(nn.Module):
             y = self.qkv.qkv(x_orig)
             y = self.qkv_dw(y)
             if has_pad:
-                y = F.pad(y, (0, 0, 0, pad_w, 0, pad_h))
+                y = _pad_swin3d(y, pad_h, pad_w)
             windows, _ = window_partition_3d(y, T_w, H_w, W_w)
             qkv_tokens = windows.reshape(
                 nW_total, N, 3, self.num_heads, self.head_dim)
             gate_src = x_orig
             if has_pad:
-                gate_src = F.pad(gate_src, (0, 0, 0, pad_w, 0, pad_h))
+                gate_src = _pad_swin3d(gate_src, pad_h, pad_w)
             gate_windows, _ = window_partition_3d(gate_src, T_w, H_w, W_w)
             gate_tokens = gate_windows.reshape(nW_total, N, C)
         else:
@@ -3054,7 +3065,7 @@ class SwinBlock3D(nn.Module):
             Hp = math.ceil(H / H_w) * H_w
             Wp = math.ceil(W / W_w) * W_w
             if Hp != H or Wp != W:
-                x = F.pad(x, (0, 0, 0, Wp - W, 0, Hp - H))
+                x = _pad_swin3d(x, Hp - H, Wp - W)
             region_groups = _shifted_region_groups_3d_cached(
                 T, H, W, Hp, Wp, H_w, W_w, sh, sw)
             x = _cyclic_shift_3d(x, (0, -sh, -sw))
