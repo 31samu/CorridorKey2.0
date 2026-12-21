@@ -88,3 +88,21 @@ def test_safe_remove_tolerates_permission_error(tmp_path, monkeypatch):
     target.write_bytes(b"data")
     monkeypatch.setattr(video_io.os, "remove", lambda *args: (_ for _ in ()).throw(PermissionError("in use")))
     video_io.safe_remove(target)
+
+
+def test_scaled_cutout_restores_native_size():
+    import torch
+    from corridorkey.runtime import _render_predictions_exr_torch, _resize_output_torch
+
+    meta = dict(model_native_hw=(3, 5), output_hw=(7, 11), pad=(1, 2, 2, 3),
+                despill_strength=0.0)
+    logits = torch.zeros(2, 4, 8, 8)
+    logits[:, 0, 2:5, 1:6] = torch.arange(5) / 4
+    logits[1, 1, 2:5, 1:6] = 0.5
+    output = _render_predictions_exr_torch(meta, {"cutout", "alpha"}, None, logits)
+    assert output["cutout"].shape == (2, 7, 11, 4)
+    expected = video_io.resize_chw_lanczos(logits[0, :1, 2:5, 1:6].numpy(), (7, 11))
+    np.testing.assert_allclose(output["cutout"][0, :, :, 3], expected[0].clip(0, 1))
+    np.testing.assert_array_equal(output["alpha"], output["cutout"][..., 3:])
+    assert output["cutout"][1, :, :, 2].min() > output["cutout"][0, :, :, 2].max()
+    assert _resize_output_torch(logits, dict(model_native_hw=(8, 8), output_hw=(8, 8))) is logits
