@@ -352,18 +352,40 @@ def _convert_linear_conv_bf16(root: torch.nn.Module) -> None:
                     param.data = param.detach().bfloat16()
 
 
+def _clear_foundation_caches(foundations) -> None:
+    cradio = getattr(foundations, "cradio", None)
+    if cradio is None:
+        return
+    for module in cradio.modules():
+        cache = getattr(module, "_pos_cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+
+
 def _prepare_mps_foundations(foundations, *, bf16: bool, fp16: bool = False):
     foundations.requires_grad_(False)
     # FrozenFoundations calls only the MoGe encoder. Avoid moving the
     # depth/normal prediction heads to unified GPU memory on each clip.
-    moge = foundations.moge
+    moge = getattr(foundations, "moge", None)
     for name in ("neck", "points_head", "normal_head", "mask_head", "scale_head"):
         if isinstance(getattr(moge, name, None), torch.nn.Module):
             setattr(moge, name, None)
     if fp16 or bf16:
-        # Keep frozen foundations on the verified BF16-weight path.
-        _convert_linear_conv_bf16(foundations)
         cradio = getattr(foundations, "cradio", None)
+        if fp16 and cradio is not None:
+            # Keep MoGe and RVM on BF16 while running C-RADIO in FP16 for
+            # higher throughput and closer parity with FP32.
+            for child_name, child in foundations.named_children():
+                if child_name != "cradio" and child is not None:
+                    _convert_linear_conv_bf16(child)
+            if not getattr(cradio, "_mps_fp16", False):
+                cradio.half()
+                cond = getattr(cradio, "input_conditioner", None)
+                if cond is not None and hasattr(cond, "dtype"):
+                    cond.dtype = torch.float16
+                cradio._mps_fp16 = True
+        else:
+            _convert_linear_conv_bf16(foundations)
         prepacked = cradio.__dict__.pop("_prepacked_buffers", None) if cradio is not None else None
         pack_module_weights(foundations, prepacked=prepacked)
 
@@ -506,7 +528,8 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
     cfg["device"] = "cpu" if checkpoint_init else device
     cfg["stage1_recurrent_64_sites"] = ()
     if checkpoint_init and is_safetensors:
-        cfg["bf16_foundations"] = True
+        cfg["bf16_foundations"] = bool(mps_bf16)
+        cfg["fp16_cradio"] = bool(mps_fp16)
 
     print(f"Loading CorridorKey v2 runtime weights: {paths.weights}", flush=True)
     if ckpt is None:
@@ -789,6 +812,7 @@ def _clear_mps_index_caches() -> None:
 
 def _phase2_setup(model, *, release_stages: bool = False):
     device = model_device(model)
+    _clear_foundation_caches(model.foundations)
     if release_stages:
         model.foundations = None
         model.stage1 = None
@@ -1277,15 +1301,18 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
         foundation_paths = None
         if cfg.low_vram or rvm_feat_path is not None:
             foundation_chunk = max(1, int(cfg.low_vram_foundation_chunk))
-            if (device.type == "mps" and getattr(model, "_mps_optimized", False)
-                    and H * W <= 1280 * 768):
-                foundation_chunk = max(foundation_chunk, 4)
+            if device.type == "mps" and getattr(model, "_mps_optimized", False):
+                if H * W <= 1280 * 768:
+                    foundation_chunk = max(foundation_chunk, 4)
+                elif H * W <= 1920 * 1152:
+                    foundation_chunk = max(foundation_chunk, 2)
             foundation_paths = precompute_features(
                 model, input_path, meta, reader_kind=reader_kind, rvm_path=rvm_feat_path,
                 rvm_chunk=max(1, min(int(cfg.hann_chunk), 8)),
                 foundation_prefix=foundation_prefix if cfg.low_vram else None,
                 foundation_chunk=foundation_chunk)
         if cfg.low_vram:
+            _clear_foundation_caches(model.foundations)
             if release_stages:
                 model.foundations = None
             else:

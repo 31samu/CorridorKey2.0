@@ -755,7 +755,7 @@ class ImageSequenceWriter:
                  channels: int = 3, dtype: str = "half", maxsize: int = 2,
                  frame_name: str = "frame", compression: str = "zip",
                  file_format: str = "exr", png_rgb_bits: int = 16):
-        if file_format not in ("exr", "png") or compression not in ("zip", "none"):
+        if file_format not in ("exr", "png") or compression not in ("zip", "piz", "none"):
             raise ValueError("Invalid image sequence format or EXR compression")
         if png_rgb_bits not in (10, 16):
             raise ValueError("PNG RGB precision must be 10 or 16 bits")
@@ -770,16 +770,20 @@ class ImageSequenceWriter:
         self.frame_name = frame_name
         exr_type = (cv2.IMWRITE_EXR_TYPE_HALF if dtype == "half"
                     else cv2.IMWRITE_EXR_TYPE_FLOAT)
+        exr_compression = {
+            "zip": cv2.IMWRITE_EXR_COMPRESSION_ZIP,
+            "piz": cv2.IMWRITE_EXR_COMPRESSION_PIZ,
+            "none": cv2.IMWRITE_EXR_COMPRESSION_NO,
+        }[compression]
         self.clamp_half = file_format == "exr" and dtype == "half"
         self.imwrite_params = [cv2.IMWRITE_PNG_COMPRESSION, 1] if file_format == "png" else [
             cv2.IMWRITE_EXR_TYPE, exr_type,
-            cv2.IMWRITE_EXR_COMPRESSION,
-            cv2.IMWRITE_EXR_COMPRESSION_ZIP if compression == "zip" else cv2.IMWRITE_EXR_COMPRESSION_NO,
+            cv2.IMWRITE_EXR_COMPRESSION, exr_compression,
         ]
         os.makedirs(self.dir_path, exist_ok=True)
         self.frame_idx = 0
         # Bound outstanding frames, including running writes. PNG stays serial.
-        workers = 2 if file_format == "exr" else 1
+        workers = min(4, os.cpu_count() or 2) if file_format == "exr" else 1
         self.pool = ThreadPoolExecutor(max_workers=workers)
         self.limit = workers + max(0, maxsize)
         self.pending = deque()

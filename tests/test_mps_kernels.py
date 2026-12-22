@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("dim", [64, 80, 96])
+@pytest.mark.parametrize("dim", [64, 80, 96, 512, 1280])
 def test_metal_rms_norm_matches_pytorch(dtype, dim):
     torch.manual_seed(1)
     x = torch.randn(2, 4, 17, dim, device="mps", dtype=dtype)
@@ -174,6 +174,103 @@ def test_async_mps_attention_matches_reference():
     assert actual is not None
     assert mps_attention.is_async()
     torch.testing.assert_close(actual.float(), expected, atol=2e-3, rtol=2e-3)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_metal_qkv_window_and_gate_kernels_match_reference(dtype):
+    torch.manual_seed(15)
+    tol = 2e-2 if dtype == torch.bfloat16 else 5e-3
+    # split_qkv
+    qkv_in = torch.randn(3, 17, 3 * 4 * 32, device="mps", dtype=dtype)
+    with torch.inference_mode():
+        q, k, v = mps_kernels.split_qkv(qkv_in, 4, 32)
+        qr, kr, vr = qkv_in.reshape(3, 17, 3, 4, 32).permute(2, 0, 3, 1, 4).contiguous().unbind(0)
+    assert q.storage_offset() == k.storage_offset() == v.storage_offset() == 0
+    assert torch.equal(q.cpu(), qr.cpu()) and torch.equal(k.cpu(), kr.cpu()) and torch.equal(v.cpu(), vr.cpu())
+
+    # pad_roll_window_partition_2d + window_unpartition_roll_crop_2d
+    x = torch.randn(2, 18, 22, 32, device="mps", dtype=dtype)
+    with torch.inference_mode():
+        win, (hp, wp) = mps_kernels.pad_roll_window_partition_2d(x, 8, 4, 4)
+        inv = mps_kernels.window_unpartition_roll_crop_2d(win, 8, 18, 22, hp, wp, 2, 4, 4)
+    assert torch.equal(inv.cpu(), x.cpu())
+
+    # window_partition_split_qkv_2d
+    y = torch.randn(1, 18, 22, 3 * 4 * 16, device="mps", dtype=dtype)
+    with torch.inference_mode():
+        wq, wk, wv = mps_kernels.window_partition_split_qkv_2d(y, 8, 4, 16)
+        yp = F.pad(y, (0, 0, 0, (-22) % 8, 0, (-18) % 8))
+        wref, _ = blocks.window_partition_2d(yp, 8)
+        wqr, wkr, wvr = wref.reshape(-1, 64, 3, 4, 16).permute(2, 0, 3, 1, 4).contiguous().unbind(0)
+    assert torch.equal(wq.cpu(), wqr.cpu()) and torch.equal(wk.cpu(), wkr.cpu()) and torch.equal(wv.cpu(), wvr.cpu())
+
+    # apply_gate_transpose
+    attn = torch.randn(3, 4, 17, 32, device="mps", dtype=dtype)
+    logits = torch.randn(3, 17, 4, device="mps", dtype=dtype)
+    with torch.inference_mode():
+        gated = mps_kernels.apply_gate_transpose(attn, logits)
+        gate_ref = torch.sigmoid(logits).transpose(-1, -2).unsqueeze(-1).to(dtype)
+        expected = (attn * gate_ref).transpose(1, 2).reshape(3, 17, 4 * 32)
+    torch.testing.assert_close(gated.float(), expected.float(), atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("qkv_dw_kernel", [0, 7])
+@pytest.mark.parametrize("shift", [(0, 0), (4, 4)])
+def test_swin_block_2d_padded_fast_path_matches_cpu(dtype, qkv_dw_kernel, shift):
+    torch.manual_seed(16)
+    blk = blocks.SwinBlock2D(32, 4, window_size=8, shift=shift, qkv_dw_kernel=qkv_dw_kernel).eval()
+    nn.init.normal_(blk.attn.proj.weight, std=0.1)
+    nn.init.normal_(blk.mlp.w_down.weight, std=0.1)
+    x_cpu = torch.randn(1, 18, 22, 32)
+    with torch.inference_mode():
+        expected = blk(x_cpu)
+        blk_mps = blk.to("mps", dtype=dtype)
+        actual = blk_mps(x_cpu.to("mps", dtype=dtype)).float().cpu()
+    tol = 5e-2 if dtype == torch.bfloat16 else 1e-2
+    torch.testing.assert_close(actual, expected, atol=tol, rtol=tol)
+
+
+def test_patchify_conv_banded_matches_conv2d():
+    torch.manual_seed(17)
+    pc = blocks.PatchifyConv(3, 16, 16, overlap_mult=2).eval().half().to("mps")
+    # 3840x2176 exceeds the 2**26 single-pass unfold element threshold.
+    x = torch.randn(1, 3, 2176, 3840, device="mps", dtype=torch.float16)
+    with torch.inference_mode():
+        actual = pc(x)
+        expected = F.conv2d(x, pc.conv.weight, pc.conv.bias, stride=16, padding=8)
+    torch.testing.assert_close(actual.float(), expected.float(), atol=1e-2, rtol=1e-2)
+
+
+def test_cradio_fast_fp16_pos_cache_and_contiguous_output():
+    from corridorkey.foundations import _FastRADIOModel
+
+    torch.manual_seed(18)
+    m = _FastRADIOModel(
+        embed_dim=64, depth=2, num_heads=4, hidden_dim=128,
+        patch_size=16, max_size=256, num_cls_tokens=1, num_registers=1, num_summary=1,
+    ).eval()
+    nn.init.normal_(m.model.patch_generator.pos_embed, std=0.05)
+    nn.init.normal_(m.model.patch_generator.cls_token.token, std=0.05)
+    m.input_conditioner.norm_mean.fill_(0.5)
+    m.input_conditioner.norm_std.fill_(0.25)
+    m.summary_idxs.zero_()
+    x = torch.rand(1, 3, 96, 160)
+    with torch.inference_mode():
+        ref = m(x, feature_fmt="NCHW").features
+
+    m_mps = m.half().to("mps")
+    m_mps.input_conditioner.dtype = torch.float16
+    m_mps._mps_fp16 = True
+    with torch.inference_mode():
+        out1 = m_mps(x.to("mps", dtype=torch.float16), feature_fmt="NCHW").features
+        pg = m_mps.model.patch_generator
+        assert len(pg._pos_cache) == 1
+        out2 = m_mps(x.to("mps", dtype=torch.float16), feature_fmt="NCHW").features
+        assert out1.is_contiguous() and torch.equal(out1.cpu(), out2.cpu())
+        torch.testing.assert_close(out1.float().cpu(), ref, atol=2e-2, rtol=2e-2)
+        m_mps.to("cpu")
+        assert len(pg._pos_cache) == 0
 
 
 def test_full_spatial_keeps_query_chunk_without_native_attention(monkeypatch):

@@ -832,6 +832,58 @@ def _sdpa_with_region_ids(
 
 
 @lru_cache(maxsize=512)
+def _padded_region_groups_2d_cached(
+    H: int,
+    W: int,
+    Hp: int,
+    Wp: int,
+    window_size: int,
+) -> tuple[int, tuple[int, ...], tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]]:
+    w = int(window_size)
+    region = torch.full((Hp, Wp), -1, dtype=torch.int16)
+    region[:H, :W] = 0
+    nH, nW = Hp // w, Wp // w
+    region = region.view(nH, w, nW, w).permute(0, 2, 1, 3).contiguous().view(nH * nW, w * w)
+    num_windows = int(region.shape[0])
+    valid = region >= 0
+    full = valid.all(dim=1)
+    full_idx = tuple(torch.nonzero(full, as_tuple=False).flatten().tolist())
+    groups: dict[tuple[int, ...], list[int]] = {}
+    for win_idx in torch.nonzero(~full, as_tuple=False).flatten().tolist():
+        token_tuple = tuple(torch.nonzero(region[win_idx] >= 0, as_tuple=False).flatten().tolist())
+        if token_tuple:
+            groups.setdefault(token_tuple, []).append(int(win_idx))
+    return num_windows, full_idx, tuple(
+        (token_tuple, tuple(win_list))
+        for token_tuple, win_list in groups.items()
+    )
+
+
+@lru_cache(maxsize=512)
+def _padded_region_groups_3d_cached(
+    T: int,
+    H: int,
+    W: int,
+    Hp: int,
+    Wp: int,
+    window_H: int,
+    window_W: int,
+) -> tuple[int, tuple[int, ...], tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]]:
+    if int(window_H) != int(window_W):
+        raise ValueError("padded 3D region groups currently require square spatial windows")
+    num_windows, full_idx, groups_2d = _padded_region_groups_2d_cached(H, W, Hp, Wp, window_H)
+    spatial_tokens = int(window_H) * int(window_W)
+    groups_3d = tuple(
+        (
+            tuple(t * spatial_tokens + int(idx) for t in range(int(T)) for idx in sp),
+            win_tuple,
+        )
+        for sp, win_tuple in groups_2d
+    )
+    return num_windows, full_idx, groups_3d
+
+
+@lru_cache(maxsize=512)
 def _shifted_region_groups_2d_cached(
     H: int,
     W: int,
@@ -1068,7 +1120,13 @@ class _QKVProj(nn.Module):
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """x: (..., N, dim). Returns q, k, v each (..., num_heads, N, head_dim)."""
         *B_dims, N, _ = x.shape
-        qkv = self.qkv(x).reshape(*B_dims, N, 3, self.num_heads, self.head_dim)
+        qkv_lin = self.qkv(x)
+        if qkv_lin.device.type == "mps":
+            from .mps_kernels import split_qkv
+            fast = split_qkv(qkv_lin, self.num_heads, self.head_dim)
+            if fast is not None:
+                return fast
+        qkv = qkv_lin.reshape(*B_dims, N, 3, self.num_heads, self.head_dim)
         qkv = qkv.permute(*range(len(B_dims)), -3, -2, -4, -1).contiguous()
         q, k, v = qkv.unbind(dim=-4)   # each (..., num_heads, N, head_dim)
         return q, k, v
@@ -1094,6 +1152,17 @@ class HeadwiseAttentionGate(nn.Module):
         gate = torch.sigmoid(self.proj(query_tokens))
         gate = gate.transpose(-1, -2).unsqueeze(-1).to(dtype=attn.dtype)
         return attn * gate
+
+    def forward_flat(self, query_tokens: torch.Tensor, attn: torch.Tensor) -> torch.Tensor:
+        """Apply headwise gate and transpose (B, heads, N, D) -> (B, N, heads*D)."""
+        if attn.device.type == "mps" and attn.dim() == 4 and query_tokens.dim() == 3:
+            from .mps_kernels import apply_gate_transpose
+            logits = self.proj(query_tokens)
+            fast = apply_gate_transpose(attn, logits)
+            if fast is not None:
+                return fast
+        gated = self.forward(query_tokens, attn)
+        return gated.transpose(-2, -3).reshape(*attn.shape[:-3], attn.shape[-2], -1)
 
     def grid(self, query_grid: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         """query_grid: (..., C). Returns (..., heads, 1)."""
@@ -1212,6 +1281,10 @@ class SwinAttention2D(nn.Module):
         attn_mask: torch.Tensor | None = None,
         region_groups: tuple[int, tuple[int, ...], tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]] | None = None,
         region_ids: torch.Tensor | None = None,
+        *,
+        shift: Tuple[int, int] = (0, 0),
+        out_shift: Tuple[int, int] | None = None,
+        out_hw: Tuple[int, int] | None = None,
     ) -> torch.Tensor:
         """x: (B, H, W, C). Returns (B, H, W, C).
 
@@ -1221,37 +1294,63 @@ class SwinAttention2D(nn.Module):
         """
         B, H, W, C = x.shape
         w = self.window_size
+        sh, sw = int(shift[0]), int(shift[1])
         pad_h = (-H) % w
         pad_w = (-W) % w
         has_pad = pad_h != 0 or pad_w != 0
-        x_orig = x
-        if has_pad and self.qkv_dw is None:
-            # F.pad arg order for (B, H, W, C): (C_l, C_r, W_l, W_r, H_l, H_r)
-            x = F.pad(x, (0, 0, 0, pad_w, 0, pad_h))
         Hp, Wp = H + pad_h, W + pad_w
+        N = w * w
+        nW_total = B * (Hp // w) * (Wp // w)
+        x_orig = x
+        mps_fast = (
+            x.device.type == "mps" and not self.training
+            and not torch.is_grad_enabled() and x.dtype in (torch.float16, torch.bfloat16)
+        )
 
         if self.qkv_dw is not None:
-            N = w * w
-            nW_total = B * (Hp // w) * (Wp // w)
             y = self.qkv.qkv(x_orig)
             y = self.qkv_dw(y)
-            if has_pad:
-                y = F.pad(y, (0, 0, 0, pad_w, 0, pad_h))
-            windows, _ = window_partition_2d(y, w)
-            qkv = (windows.reshape(nW_total, N, 3, self.num_heads, self.head_dim)
-                          .permute(2, 0, 3, 1, 4)
-                          .contiguous())
-            q, k, v = qkv.unbind(dim=0)
-            gate_src = x_orig
-            if has_pad:
-                gate_src = F.pad(gate_src, (0, 0, 0, pad_w, 0, pad_h))
-            gate_windows, _ = window_partition_2d(gate_src, w)
-            gate_tokens = gate_windows.reshape(nW_total, N, C)
+            fast_qkv = None
+            fast_gate = None
+            if mps_fast:
+                from .mps_kernels import pad_roll_window_partition_2d, window_partition_split_qkv_2d
+                fast_qkv = window_partition_split_qkv_2d(y, w, self.num_heads, self.head_dim)
+                fast_gate = pad_roll_window_partition_2d(x_orig, w, 0, 0)
+            if fast_qkv is not None:
+                q, k, v = fast_qkv
+            else:
+                if has_pad:
+                    y = F.pad(y, (0, 0, 0, pad_w, 0, pad_h))
+                windows, _ = window_partition_2d(y, w)
+                qkv = (windows.reshape(nW_total, N, 3, self.num_heads, self.head_dim)
+                              .permute(2, 0, 3, 1, 4)
+                              .contiguous())
+                q, k, v = qkv.unbind(dim=0)
+            if fast_gate is not None:
+                gate_tokens = fast_gate[0]
+            else:
+                gate_src = x_orig
+                if has_pad:
+                    gate_src = F.pad(gate_src, (0, 0, 0, pad_w, 0, pad_h))
+                gate_windows, _ = window_partition_2d(gate_src, w)
+                gate_tokens = gate_windows.reshape(nW_total, N, C)
         else:
-            windows, _ = window_partition_2d(x, w)
-            nW_total = windows.shape[0]
-            N = w * w
-            tokens = windows.reshape(nW_total, N, C)
+            fast_tokens = None
+            if mps_fast:
+                from .mps_kernels import pad_roll_window_partition_2d
+                res = pad_roll_window_partition_2d(x_orig, w, sh, sw)
+                if res is not None:
+                    fast_tokens = res[0]
+            if fast_tokens is not None:
+                tokens = fast_tokens
+            else:
+                if has_pad:
+                    # F.pad arg order for (B, H, W, C): (C_l, C_r, W_l, W_r, H_l, H_r)
+                    x = F.pad(x, (0, 0, 0, pad_w, 0, pad_h))
+                if sh or sw:
+                    x = _cyclic_shift_2d(x, (-sh, -sw))
+                windows, _ = window_partition_2d(x, w)
+                tokens = windows.reshape(nW_total, N, C)
             q, k, v = self.qkv(tokens)
             gate_tokens = tokens
         # q, k, v: (nW_total, num_heads, N, head_dim)
@@ -1262,11 +1361,20 @@ class SwinAttention2D(nn.Module):
         q = apply_rotary(q, cos, sin)
         k = apply_rotary(k, cos, sin)
 
+        if (has_pad and region_groups is None and attn_mask is None
+                and region_ids is None and mps_fast):
+            region_groups = _padded_region_groups_2d_cached(H, W, Hp, Wp, w)
+
         window_batch = int(getattr(self, 'inference_window_batch', 0) or 0)
         if window_batch > 0 and not self.training and x.device.type == 'mps':
             max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
-            window_batch = _resolve_mps_attn_batch(
-                window_batch, nW_total, self.num_heads * N * N, max_elems)
+            if max_elems > 0 and attn_mask is None:
+                from .mps_attention import available as native_available
+                if native_available():
+                    window_batch = 0
+            if window_batch > 0:
+                window_batch = _resolve_mps_attn_batch(
+                    window_batch, nW_total, self.num_heads * N * N, max_elems)
         if window_batch > 0 and not self.training and nW_total > window_batch:
             mask = None
             if attn_mask is not None:
@@ -1318,14 +1426,22 @@ class SwinAttention2D(nn.Module):
         else:
             attn = _mps_sdpa(q, k, v)
 
-        attn = self.attn_gate(gate_tokens, attn)
-        attn = attn.transpose(1, 2).reshape(nW_total, N, C)
+        attn = self.attn_gate.forward_flat(gate_tokens, attn)
         attn = self.proj(attn)
 
+        osh, osw = out_shift if out_shift is not None else (sh, sw)
+        H_out, W_out = out_hw if out_hw is not None else (H, W)
+        if mps_fast:
+            from .mps_kernels import window_unpartition_roll_crop_2d
+            fast_out = window_unpartition_roll_crop_2d(attn, w, H_out, W_out, Hp, Wp, B, osh, osw)
+            if fast_out is not None:
+                return fast_out
         out_w = attn.reshape(nW_total, w, w, C)
         out = window_unpartition_2d(out_w, w, (Hp, Wp), B)
-        if has_pad:
-            out = out[:, :H, :W, :].contiguous()
+        if osh or osw:
+            out = _cyclic_shift_2d(out, (osh, osw))
+        if H_out != Hp or W_out != Wp:
+            out = out[:, :H_out, :W_out, :].contiguous()
         return out
 
 
@@ -1597,15 +1713,22 @@ class SwinAttention3D(nn.Module):
 
         pad_attn_mask = None
         if has_pad and region_groups is None and region_ids is None:
-            # Spatial validity (per window) tiled across T (T never padded).
-            real = torch.zeros(Hp, Wp, dtype=torch.bool, device=x.device)
-            real[:H, :W] = True
-            real = real.view(nH_w, H_w, nW_w, W_w).permute(0, 2, 1, 3).contiguous()
-            per_win_hw = real.view(nH_w * nW_w, H_w * W_w)
-            per_win_mask = per_win_hw.unsqueeze(1).expand(-1, T_w, -1)
-            per_win_mask = per_win_mask.reshape(nH_w * nW_w, N)
-            pad_attn_mask = per_win_mask.unsqueeze(0).expand(
-                B, -1, -1).reshape(nW_total, 1, 1, N)
+            if (x.device.type == 'mps' and not self.training
+                    and not torch.is_grad_enabled()
+                    and x.dtype in (torch.float16, torch.bfloat16)
+                    and H_w == W_w):
+                region_groups = _padded_region_groups_3d_cached(
+                    T_w, H, W, Hp, Wp, H_w, W_w)
+            else:
+                # Spatial validity (per window) tiled across T (T never padded).
+                real = torch.zeros(Hp, Wp, dtype=torch.bool, device=x.device)
+                real[:H, :W] = True
+                real = real.view(nH_w, H_w, nW_w, W_w).permute(0, 2, 1, 3).contiguous()
+                per_win_hw = real.view(nH_w * nW_w, H_w * W_w)
+                per_win_mask = per_win_hw.unsqueeze(1).expand(-1, T_w, -1)
+                per_win_mask = per_win_mask.reshape(nH_w * nW_w, N)
+                pad_attn_mask = per_win_mask.unsqueeze(0).expand(
+                    B, -1, -1).reshape(nW_total, 1, 1, N)
 
         # Local positions per window: t=0..T-1 (full), h=0..H_w-1, w=0..W_w-1.
         # Temporal inter-window info isn't needed since T_w=T (no temporal
@@ -1646,8 +1769,7 @@ class SwinAttention3D(nn.Module):
                     dropout_p=0.0, is_causal=False)
             else:
                 attn = _mps_sdpa(q, k, v)
-            attn = self.attn_gate(gate_tokens, attn)
-            attn = attn.transpose(1, 2).reshape(end - start, N, C)
+            attn = self.attn_gate.forward_flat(gate_tokens, attn)
             return self.proj(attn)
 
         use_lazy_window_path = (
@@ -1741,8 +1863,7 @@ class SwinAttention3D(nn.Module):
                     dropout_p=0.0, is_causal=False)
             else:
                 attn = _mps_sdpa(q, k, v)
-            attn = self.attn_gate(gate_tokens[start:end], attn)
-            attn = attn.transpose(1, 2).reshape(end - start, N, C)
+            attn = self.attn_gate.forward_flat(gate_tokens[start:end], attn)
             return self.proj(attn)
 
         can_batch_windows = (
@@ -2101,10 +2222,17 @@ class CSwinAttention2D(nn.Module):
         # runs on the full spatial map before strip reshape.
         if self.qkv_dw is not None:
             y = self.qkv_dw(self.qkv.qkv(x))
-            qkv = (y.reshape(B, H * W, 3, self.num_heads, D)
-                    .permute(2, 0, 3, 1, 4)
-                    .contiguous())
-            q, k, v = qkv.unbind(dim=0)
+            fast = None
+            if y.device.type == "mps":
+                from .mps_kernels import split_qkv
+                fast = split_qkv(y.reshape(B, H * W, 3 * C), self.num_heads, D)
+            if fast is not None:
+                q, k, v = fast
+            else:
+                qkv = (y.reshape(B, H * W, 3, self.num_heads, D)
+                        .permute(2, 0, 3, 1, 4)
+                        .contiguous())
+                q, k, v = qkv.unbind(dim=0)
         else:
             x_flat = x.reshape(B, H * W, C)
             q, k, v = self.qkv(x_flat)                          # each (B, num_heads, H*W, D)
@@ -2605,10 +2733,17 @@ class FullSpatialAttention2D(nn.Module):
         query_chunk = int(getattr(self, 'inference_query_chunk_tokens', 0) or 0)
         if self.qkv_dw is not None:
             y = self.qkv_dw(self.qkv.qkv(x))
-            qkv = (y.reshape(BT, N, 3, self.num_heads, self.head_dim)
-                    .permute(2, 0, 3, 1, 4)
-                    .contiguous())
-            q, k, v = qkv.unbind(dim=0)
+            fast = None
+            if y.device.type == "mps":
+                from .mps_kernels import split_qkv
+                fast = split_qkv(y.reshape(BT, N, 3 * C), self.num_heads, self.head_dim)
+            if fast is not None:
+                q, k, v = fast
+            else:
+                qkv = (y.reshape(BT, N, 3, self.num_heads, self.head_dim)
+                        .permute(2, 0, 3, 1, 4)
+                        .contiguous())
+                q, k, v = qkv.unbind(dim=0)
         else:
             tokens = x.reshape(BT, N, C)
             q, k, v = self.qkv(tokens)
@@ -2624,12 +2759,11 @@ class FullSpatialAttention2D(nn.Module):
             max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
             if max_elems > 0:
                 from .mps_attention import available as native_available
-                # Only widen full-spatial chunks when fused MPSGraph SDPA is
-                # available; PyTorch's unfused fallback materializes the full
-                # query x key matrix and spikes memory if widened.
+                # MPSGraph SDPA is fused O(N) memory, so unchunked execution
+                # avoids query-slice clones and extra graph compilations at 4K.
+                # Keep query chunking when falling back to unfused PyTorch SDPA.
                 if native_available():
-                    query_chunk = _resolve_mps_attn_batch(
-                        query_chunk, N, BT * self.num_heads * N, max_elems * 4)
+                    query_chunk = 0
         native_attention = None
         if query_chunk > 0 and not self.training and N > query_chunk and x.device.type == 'mps':
             from .mps_attention import prepare
@@ -2646,10 +2780,10 @@ class FullSpatialAttention2D(nn.Module):
                         dropout_p=0.0, is_causal=False)
                 a = self.attn_gate(gate_tokens[:, start:end], a)
                 attn[:, :, start:end] = a
+            attn = attn.transpose(1, 2).reshape(BT, N, C)
         else:
             attn = _mps_sdpa(q, k, v)
-            attn = self.attn_gate(gate_tokens, attn)
-        attn = attn.transpose(1, 2).reshape(BT, N, C)
+            attn = self.attn_gate.forward_flat(gate_tokens, attn)
         attn = self.proj(attn)
         return attn.reshape(B, T, H, W, C)
 
@@ -2811,14 +2945,26 @@ class SwinBlock2D(nn.Module):
             w = self.window_size
             Hp = math.ceil(H / w) * w
             Wp = math.ceil(W / w) * w
-            if Hp != H or Wp != W:
-                x = F.pad(x, (0, 0, 0, Wp - W, 0, Hp - H))
             region_groups = _shifted_region_groups_2d_cached(
                 H, W, Hp, Wp, w, sh, sw)
-            x = _cyclic_shift_2d(x, (-sh, -sw))
-            x = self.attn(x, region_groups=region_groups)
-            x = _cyclic_shift_2d(x, (sh, sw))
-            x = x[:, :H, :W, :].contiguous()
+            if (x.device.type == "mps" and not self.training
+                    and not torch.is_grad_enabled()
+                    and x.dtype in (torch.float16, torch.bfloat16)):
+                if self.attn.qkv_dw is None:
+                    x = self.attn(x, region_groups=region_groups, shift=(sh, sw))
+                else:
+                    if Hp != H or Wp != W:
+                        x = F.pad(x, (0, 0, 0, Wp - W, 0, Hp - H))
+                    x = _cyclic_shift_2d(x, (-sh, -sw))
+                    x = self.attn(x, region_groups=region_groups,
+                                  out_shift=(sh, sw), out_hw=(H, W))
+            else:
+                if Hp != H or Wp != W:
+                    x = F.pad(x, (0, 0, 0, Wp - W, 0, Hp - H))
+                x = _cyclic_shift_2d(x, (-sh, -sw))
+                x = self.attn(x, region_groups=region_groups)
+                x = _cyclic_shift_2d(x, (sh, sw))
+                x = x[:, :H, :W, :].contiguous()
         else:
             x = self.attn(x)
         x = shortcut + x
@@ -3306,15 +3452,41 @@ class PatchifyConv(nn.Module):
                 and self.conv.padding == (8, 8) and self.conv.groups == 1
                 and self.conv.weight.dtype in (torch.float16, torch.bfloat16)):
             b, c, h, w = x.shape
-            if h % 16 == 0 and w % 16 == 0 and (b * c * 1024 * (h // 16) * (w // 16)) <= 2**26:
+            if h % 16 == 0 and w % 16 == 0:
+                h_out, w_out = h // 16, w // 16
+                row_elems = c * 1024 * w_out
                 with torch.autocast("mps", enabled=False):
                     use_fp16 = (x.dtype == torch.float16 and self.conv.weight.dtype == torch.float16)
                     dt = torch.float16 if use_fp16 else torch.float32
                     out_dt = torch.float16 if use_fp16 else torch.bfloat16
-                    cols = F.unfold(x.to(dt), 32, padding=8, stride=16)
+                    weight = self.conv.weight.flatten(1).to(dt)
                     bias = self.conv.bias.to(dt) if self.conv.bias is not None else None
-                    out = F.linear(cols.transpose(1, 2), self.conv.weight.flatten(1).to(dt), bias)
-                    return out.to(out_dt).transpose(1, 2).reshape(b, self.conv.out_channels, h // 16, w // 16)
+                    if b * row_elems * h_out <= 2**26:
+                        cols = F.unfold(x.to(dt), 32, padding=8, stride=16)
+                        out = F.linear(cols.transpose(1, 2), weight, bias)
+                        return out.to(out_dt).transpose(1, 2).reshape(b, self.conv.out_channels, h_out, w_out)
+                    if row_elems <= 2**26:
+                        # Band horizontal output rows so 4K inputs stay within the unfold budget.
+                        band_rows = max(1, (2**26) // max(1, b * row_elems))
+                        b_step = b if (b * row_elems <= 2**26) else max(1, (2**26) // row_elems)
+                        if b_step < b:
+                            band_rows = max(1, (2**26) // max(1, b_step * row_elems))
+                        out = x.new_empty((b, self.conv.out_channels, h_out, w_out), dtype=out_dt)
+                        for b0 in range(0, b, b_step):
+                            b1 = min(b0 + b_step, b)
+                            xb = x[b0:b1].to(dt)
+                            for r0 in range(0, h_out, band_rows):
+                                r1 = min(r0 + band_rows, h_out)
+                                y_lo = max(0, 16 * r0 - 8)
+                                y_hi = min(h, 16 * (r1 - 1) + 24)
+                                pad_top = max(0, 8 - 16 * r0)
+                                pad_bot = max(0, (16 * (r1 - 1) + 24) - h)
+                                band = F.pad(xb[:, :, y_lo:y_hi, :], (8, 8, pad_top, pad_bot))
+                                cols = F.unfold(band, 32, padding=0, stride=16)
+                                part = F.linear(cols.transpose(1, 2), weight, bias)
+                                out[b0:b1, :, r0:r1, :] = part.to(out_dt).transpose(1, 2).reshape(
+                                    b1 - b0, self.conv.out_channels, r1 - r0, w_out)
+                        return out
         return self.conv(x)
 
 

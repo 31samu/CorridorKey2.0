@@ -148,11 +148,22 @@ class _FastViTPatchGenerator(nn.Module):
         self.embedder = nn.Linear(3 * patch_size * patch_size, embed_dim, bias=False)
         self.pos_embed = nn.Parameter(torch.empty(1, self.num_rows * self.num_cols, embed_dim))
         self.cls_token = _FastClsToken(embed_dim, num_cls_tokens, num_registers)
+        self._pos_cache: dict[tuple, torch.Tensor] = {}
+
+    def _apply(self, fn, recurse=True):
+        self._pos_cache.clear()
+        return super()._apply(fn, recurse=recurse)
 
     def _get_pos_embeddings(self, py: int, px: int) -> torch.Tensor:
         if self.num_rows == py and self.num_cols == px:
             return self.pos_embed
-        pos = self.pos_embed.reshape(1, self.num_rows, self.num_cols, -1).permute(0, 3, 1, 2)
+        use_cache = not self.training and not torch.is_grad_enabled()
+        if use_cache:
+            key = (py, px, self.pos_embed.device, self.pos_embed.dtype, self.pos_embed.data_ptr())
+            cached = self._pos_cache.get(key)
+            if cached is not None:
+                return cached
+        pos = self.pos_embed.reshape(1, self.num_rows, self.num_cols, -1).permute(0, 3, 1, 2).contiguous()
         max_dim = max(py, px)
         pos = F.interpolate(
             pos.float(), size=(max_dim, max_dim), align_corners=False, mode="bilinear",
@@ -165,7 +176,12 @@ class _FastViTPatchGenerator(nn.Module):
             pos = F.interpolate(
                 pos.float(), size=(py, px), align_corners=False, mode="bilinear",
             ).to(pos.dtype)
-        return pos.flatten(2).permute(0, 2, 1)
+        res = pos.flatten(2).permute(0, 2, 1).contiguous()
+        if use_cache:
+            if len(self._pos_cache) >= 4:
+                self._pos_cache.clear()
+            self._pos_cache[key] = res
+        return res
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, c, h, w = x.shape
@@ -190,10 +206,23 @@ class _FastViTAttention(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, n, c = x.shape
-        qkv = self.qkv(x).reshape(b, n, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv.unbind(0)
-        x = F.scaled_dot_product_attention(q, k, v)
-        return self.proj(x.transpose(1, 2).reshape(b, n, c))
+        qkv_lin = self.qkv(x)
+        fast_qkv = None
+        if qkv_lin.device.type == "mps":
+            from .mps_kernels import split_qkv
+            fast_qkv = split_qkv(qkv_lin, self.num_heads, self.head_dim)
+        if fast_qkv is not None:
+            q, k, v = fast_qkv
+        else:
+            qkv = qkv_lin.reshape(b, n, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+            q, k, v = qkv.unbind(0)
+        attn = None
+        if q.device.type == "mps" and not self.training and not torch.is_grad_enabled():
+            from .mps_attention import call as native_call
+            attn = native_call(q, k, v)
+        if attn is None:
+            attn = F.scaled_dot_product_attention(q, k, v)
+        return self.proj(attn.transpose(1, 2).reshape(b, n, c))
 
 
 class _FastViTMlp(nn.Module):
@@ -252,7 +281,7 @@ class _FastRADIOModel(nn.Module):
             feat = feat.reshape(
                 feat.shape[0], x.shape[-2] // self.patch_size,
                 x.shape[-1] // self.patch_size, feat.shape[2],
-            ).permute(0, 3, 1, 2)
+            ).permute(0, 3, 1, 2).contiguous()
         elif feature_fmt != "NLC":
             raise ValueError(f'Unsupported feature_fmt: {feature_fmt}')
         return types.SimpleNamespace(summary=summary, features=feat)
@@ -267,7 +296,7 @@ _CRADIO_LINEAR_SUFFIXES = (
 )
 
 
-def _load_fast_cradio_so400m(repo_path: Path, *, bf16: bool = False):
+def _load_fast_cradio_so400m(repo_path: Path, *, bf16: bool = False, fp16: bool = False):
     """Load C-RADIOv4-SO400M directly from config.json and model.safetensors."""
     cfg_path = repo_path / "config.json"
     weights_path = repo_path / "model.safetensors"
@@ -297,7 +326,7 @@ def _load_fast_cradio_so400m(repo_path: Path, *, bf16: bool = False):
         num_reg = (int(reg_mult) - (num_cls % int(reg_mult))) if reg_mult else 0
     num_summary = sum(1 for t in teachers if t.get("use_summary", True))
     dtype_str = str(args.get("dtype", "float32")).split(".")[-1]
-    input_dtype = getattr(torch, dtype_str, torch.float32)
+    input_dtype = torch.float16 if fp16 else getattr(torch, dtype_str, torch.float32)
 
     with skip_param_init():
         model = _FastRADIOModel(
@@ -307,6 +336,8 @@ def _load_fast_cradio_so400m(repo_path: Path, *, bf16: bool = False):
         )
 
     def target_dtype(key: str, src_dtype: torch.dtype) -> torch.dtype:
+        if fp16 and src_dtype == torch.float32:
+            return torch.float16
         if bf16 and src_dtype == torch.float32 and key.endswith(_CRADIO_LINEAR_SUFFIXES):
             return torch.bfloat16
         return src_dtype
@@ -318,18 +349,20 @@ def _load_fast_cradio_so400m(repo_path: Path, *, bf16: bool = False):
 
     _, raw = load_safetensors_streaming(
         weights_path, target_dtype_fn=target_dtype,
-        group_fn=group_fn if bf16 else None, prepacked_out=prepacked, use_nocache=True)
+        group_fn=group_fn if (bf16 or fp16) else None, prepacked_out=prepacked, use_nocache=True)
     prefix = "radio_model."
     state = {k[len(prefix):] if k.startswith(prefix) else k: v for k, v in raw.items()}
     del raw
     model.load_state_dict(state, strict=True, assign=True)
+    if fp16:
+        model._mps_fp16 = True
     if prepacked:
         model._prepacked_buffers = prepacked.get("cradio", [])
     return model
 
 
 def build_cradio_so400m(repo: str = 'nvidia/C-RADIOv4-SO400M', device='cuda', *,
-                        fast: bool = False, bf16: bool = False):
+                        fast: bool = False, bf16: bool = False, fp16: bool = False):
     """Build frozen C-RADIOv4-SO400M.
 
     C-RADIO's internal input conditioner expects RGB in [0, 1] unless
@@ -341,7 +374,7 @@ def build_cradio_so400m(repo: str = 'nvidia/C-RADIOv4-SO400M', device='cuda', *,
     m = None
     if fast and repo_path.is_dir():
         try:
-            m = _load_fast_cradio_so400m(repo_path, bf16=bf16)
+            m = _load_fast_cradio_so400m(repo_path, bf16=bf16, fp16=fp16)
         except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
             print(f"Using full C-RADIO loader: {exc}")
     if m is None:
@@ -380,7 +413,7 @@ class FrozenFoundations(nn.Module):
                  rvm_variant: str = 'small',
                  rvm_ckpt: str = None,
                  stats_path: str = None, encoder_only: bool = False,
-                 bf16_weights: bool = False):
+                 bf16_weights: bool = False, fp16_cradio: bool = False):
         super().__init__()
         self.use_moge = use_moge
         self.use_cradio = use_cradio
@@ -396,7 +429,7 @@ class FrozenFoundations(nn.Module):
         )
         self.cradio = build_cradio_so400m(
             repo=cradio_repo, device=device,
-            fast=encoder_only, bf16=bf16_weights,
+            fast=encoder_only, bf16=bf16_weights, fp16=fp16_cradio,
         ) if use_cradio else None
 
         # RVM (Recurrent Video MAE from google-deepmind/representations4d).
@@ -503,10 +536,22 @@ class FrozenFoundations(nn.Module):
 
         if self.cradio is not None:
             assert rgb_cradio is not None, "C-RADIO enabled but rgb_cradio not provided"
-            try:
-                cradio_out = self.cradio(rgb_cradio, feature_fmt='NCHW')
-            except TypeError:
-                cradio_out = self.cradio(rgb_cradio)
+            use_cradio_fp16 = (
+                rgb_cradio.device.type == "mps"
+                and getattr(self.cradio, "_mps_fp16", False)
+            )
+            if use_cradio_fp16:
+                with torch.autocast("mps", enabled=False):
+                    rgb_in = rgb_cradio.half()
+                    try:
+                        cradio_out = self.cradio(rgb_in, feature_fmt='NCHW')
+                    except TypeError:
+                        cradio_out = self.cradio(rgb_in)
+            else:
+                try:
+                    cradio_out = self.cradio(rgb_cradio, feature_fmt='NCHW')
+                except TypeError:
+                    cradio_out = self.cradio(rgb_cradio)
             cradio_feat = cradio_out.features
             if cradio_feat.dim() == 3:
                 Bc, n_tok, Cc = cradio_feat.shape
@@ -516,7 +561,8 @@ class FrozenFoundations(nn.Module):
                     raise RuntimeError(
                         f"C-RADIO token count {n_tok} != expected grid {hc}x{wc}")
                 cradio_feat = cradio_feat.transpose(1, 2).reshape(Bc, Cc, hc, wc)
-            cradio_feat = cradio_feat.float()
+            # PyTorch 2.9 MPS corrupts .float() on non-contiguous FP16 permuted tensors.
+            cradio_feat = cradio_feat.contiguous().float()
             mean = self.cradio_mean.to(
                 cradio_feat.device, cradio_feat.dtype,
             ).view(1, -1, 1, 1)

@@ -6,7 +6,7 @@ from corridorkey.video_io import ImageSequenceWriter, cv2
 
 
 @pytest.mark.parametrize("dtype", ["half", "float"])
-@pytest.mark.parametrize("compression", ["zip", "none"])
+@pytest.mark.parametrize("compression", ["zip", "piz", "none"])
 def test_exr_cache(tmp_path, dtype, compression):
     frame = np.full((32, 48, 4), [-0.125, 0.12345, 2.5, 0.375], dtype=np.float32)
     writer = ImageSequenceWriter(tmp_path, 25, (48, 32), channels=4, dtype=dtype,
@@ -17,9 +17,9 @@ def test_exr_cache(tmp_path, dtype, compression):
     actual = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
     expected = frame.astype(np.float16).astype(np.float32) if dtype == "half" else frame
     np.testing.assert_array_equal(actual, expected)
-    # EXR header compression attribute. ZIP = 3, no compression = 0.
+    # EXR header compression attribute. NONE = 0, ZIP = 3, PIZ = 4.
     header = path.read_bytes().split(b"compression\0compression\0", 1)[1]
-    assert header[4] == (3 if compression == "zip" else 0)
+    assert header[4] == {"none": 0, "zip": 3, "piz": 4}[compression]
 
 
 def test_png_cache(tmp_path):

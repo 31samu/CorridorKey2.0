@@ -114,6 +114,7 @@ class CorridorKeyV3(nn.Module):
         rope_base: float = 100.0,
         checkpoint_init: bool = False,
         bf16_foundations: bool = False,
+        fp16_cradio: bool = False,
         defer_stages: bool = False,
     ):
         super().__init__()
@@ -130,6 +131,7 @@ class CorridorKeyV3(nn.Module):
             stats_path=foundation_stats_path,
             encoder_only=checkpoint_init,
             bf16_weights=bf16_foundations,
+            fp16_cradio=fp16_cradio,
         )
 
         self._stage_kwargs = (

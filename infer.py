@@ -110,7 +110,7 @@ def main():
                           "referred, clipped to [0,1]). exr: unclamped scene-"
                           "linear OpenEXR image sequences (full HDR float). "
                           "png: linear 16-bit sequences clipped to [0,1]."))
-    ap.add_argument("--exr_compression", choices=("zip", "none"), default="zip",
+    ap.add_argument("--exr_compression", choices=("zip", "piz", "none"), default="zip",
                     help="OpenEXR compression for image sequences.")
     ap.add_argument("--png_rgb_bits", type=int, choices=(10, 16), default=16,
                     help="RGB precision inside 16-bit linear PNGs. Alpha always uses 16 bits.")
