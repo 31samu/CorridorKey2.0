@@ -7,6 +7,12 @@ of [CorridorKey 2.0](https://github.com/nikopueringer/CorridorKey2.0).
 The `mps-optimized` branch adds four optional flags to `infer.py` for testing with Blender frame sequences.
 The original model downloads and [licence](LICENSE) still apply.
 
+Frame sequences use two reader threads and two writers per EXR output. In low-memory mode,
+RVM and the frozen vision models share one decoding pass and keep their own batch sizes.
+These changes draw on [Brad Smith's inference optimizations](https://github.com/infinitewarp/CorridorKey2.0/commit/3e7c404)
+and [adityakamat24's parallel EXR writer](https://github.com/infinitewarp/CorridorKey2.0/commit/56758e6)
+from [infinitewarp's plus branch](https://github.com/infinitewarp/CorridorKey2.0/tree/54a0755890be1c2f6421c21eaacc2e6459bc9131).
+
 The [Blender extension](https://github.com/31samu/CorridorKey2.0_Blender-Node) adds a CorridorKey node to the compositor.
 
 | Flag | Effect on Apple Silicon |

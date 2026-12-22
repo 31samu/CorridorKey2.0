@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import math
 import os
@@ -278,14 +280,15 @@ def probe_video_meta(video_path: str, *, num_frames: int, shape_quantum: int,
     return meta
 
 
-def _read_frame_dir_views(path: str, *, exr_linear: bool):
+def _read_frame_dir_views(path: str, *, exr_linear: bool, need_display=True, need_model=True):
     raw = read_image_rgb(path)
     if exr_linear:
         linear = raw.astype(np.float32, copy=False)
-        display = np.clip(cu.linear_to_srgb(np.maximum(linear, 0.0)), 0.0, 1.0)
+        display = (np.clip(cu.linear_to_srgb(np.maximum(linear, 0.0)), 0.0, 1.0)
+                   if need_display else None)
     else:
         display = np.clip(raw.astype(np.float32, copy=False), 0.0, 1.0)
-        linear = cu.srgb_to_linear(display)
+        linear = cu.srgb_to_linear(display) if need_model else None
     return display, linear
 
 
@@ -297,8 +300,7 @@ def probe_frame_dir_meta(frame_dir: str, *, num_frames: int,
         raise RuntimeError(f"No frames found under {frame_dir}")
     if num_frames > 0:
         paths = paths[:num_frames]
-    first_display, _ = _read_frame_dir_views(paths[0], exr_linear=exr_linear)
-    h_native, w_native = first_display.shape[:2]
+    h_native, w_native = read_image_rgb(paths[0]).shape[:2]
     h_model, w_model = scaled_hw(h_native, w_native, model_scale)
     h_out = ceil_to_multiple(h_model, shape_quantum)
     w_out = ceil_to_multiple(w_model, shape_quantum)
@@ -354,18 +356,21 @@ def preprocess_video_frame_views(frame_bgr, meta: dict, *, need_model: bool):
     return model_t, foundation, review
 
 
-def preprocess_frame_dir_path(path: str, meta: dict, *, need_model: bool):
+def preprocess_frame_dir_path(path: str, meta: dict, *, need_model: bool,
+                              need_display: bool = True):
     h_out, w_out = meta["shape_hw"]
-    h_model, w_model = meta["model_native_hw"]
+    size = meta["model_native_hw"]
     display, linear = _read_frame_dir_views(
-        path, exr_linear=bool(meta.get("exr_linear", False)))
-    display = resize_hwc_lanczos(display, (h_model, w_model))
-    linear = resize_hwc_lanczos(linear, (h_model, w_model))
-    display, _ = center_pad_to_shape(np.clip(display, 0.0, 1.0), h_out, w_out)
-    display_t = torch.from_numpy(
-        display.transpose(2, 0, 1)).to(dtype=torch.bfloat16)
+        path, exr_linear=bool(meta.get("exr_linear", False)),
+        need_model=need_model, need_display=need_display)
+    display_t = None
+    if need_display:
+        display = resize_hwc_lanczos(display, size)
+        display, _ = center_pad_to_shape(np.clip(display, 0.0, 1.0), h_out, w_out)
+        display_t = torch.from_numpy(display.transpose(2, 0, 1)).to(dtype=torch.bfloat16)
     if not need_model:
         return None, display_t, display_t
+    linear = resize_hwc_lanczos(linear, size)
     linear, _ = center_pad_to_shape(linear, h_out, w_out)
     model = cu.linear_to_asinh(linear)
     model_t = torch.from_numpy(model.transpose(2, 0, 1)).to(dtype=torch.bfloat16)
@@ -410,31 +415,43 @@ class SequentialVideoWindowReader:
         return model, foundation, review
 
 
+def _prefetch_frames(meta, *, need_model, model_only=False):
+    """Keep two ordered reads in flight, independent of clip length."""
+    paths = iter(meta["frame_paths"])
+    options = {"need_model": need_model}
+    if model_only:
+        options["need_display"] = False
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = deque()
+        for path in paths:
+            pending.append(pool.submit(preprocess_frame_dir_path, path, meta, **options))
+            if len(pending) == 2:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+
+
 class SequentialFrameDirWindowReader:
-    def __init__(self, frame_dir: str, meta: dict):
-        self.frame_dir = frame_dir
-        self.meta = meta
-        self.paths = meta["frame_paths"]
+    def __init__(self, frame_dir: str, meta: dict, *, model_only=False):
+        self.frames = _prefetch_frames(meta, need_model=True, model_only=model_only)
+        self.model_only = model_only
         self.next_t = 0
-        self.cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self.cache = {}
 
     def close(self):
-        pass
-
-    def _read_until(self, t_end: int):
-        while self.next_t < t_end:
-            self.cache[self.next_t] = preprocess_frame_dir_path(
-                self.paths[self.next_t], self.meta, need_model=True)
-            self.next_t += 1
+        self.frames.close()
+        self.cache.clear()
 
     def window(self, t0: int, t1: int):
-        self._read_until(t1)
-        model = torch.stack([self.cache[t][0] for t in range(t0, t1)])
-        foundation = torch.stack([self.cache[t][1] for t in range(t0, t1)])
-        review = torch.stack([self.cache[t][2] for t in range(t0, t1)])
         for old_t in [k for k in self.cache if k < t0]:
             del self.cache[old_t]
-        return model, foundation, review
+        while self.next_t < t1:
+            self.cache[self.next_t] = next(self.frames)
+            self.next_t += 1
+        model = torch.stack([self.cache[t][0] for t in range(t0, t1)])
+        display = None if self.model_only else torch.stack(
+            [self.cache[t][1] for t in range(t0, t1)])
+        return model, display, display
 
 
 def iter_video_frame_chunks(video_path: str, meta: dict, *, chunk_size: int,
@@ -472,20 +489,17 @@ def iter_video_frame_chunks(video_path: str, meta: dict, *, chunk_size: int,
 
 def iter_frame_dir_chunks(frame_dir: str, meta: dict, *, chunk_size: int,
                           need_model: bool):
-    paths = meta["frame_paths"]
-    t = 0
-    while t < len(paths):
-        t0 = t
-        model_list = [] if need_model else None
-        foundation_list = []
-        while t < len(paths) and len(foundation_list) < chunk_size:
-            model, foundation, _review = preprocess_frame_dir_path(
-                paths[t], meta, need_model=need_model)
-            if need_model:
-                model_list.append(model)
-            foundation_list.append(foundation)
-            t += 1
-        yield t0, (torch.stack(model_list) if need_model else None), torch.stack(foundation_list)
+    frames = _prefetch_frames(meta, need_model=need_model)
+    try:
+        count = len(meta["frame_paths"])
+        for t in range(0, count, chunk_size):
+            batch = [next(frames) for _ in range(min(chunk_size, count - t))]
+            model = torch.stack([f[0] for f in batch]) if need_model else None
+            display = torch.stack([f[1] for f in batch])
+            del batch
+            yield t, model, display
+    finally:
+        frames.close()
 
 
 def preprocess_hint_frame(frame_bgr, meta: dict) -> torch.Tensor:
@@ -764,54 +778,31 @@ class ImageSequenceWriter:
         ]
         os.makedirs(self.dir_path, exist_ok=True)
         self.frame_idx = 0
-        self.q = queue.Queue(maxsize=maxsize)
-        self.err = None
-        self.thread = threading.Thread(target=self._worker, daemon=True)
-        self.thread.start()
+        # Bound outstanding frames, including running writes. PNG stays serial.
+        workers = 2 if file_format == "exr" else 1
+        self.pool = ThreadPoolExecutor(max_workers=workers)
+        self.limit = workers + max(0, maxsize)
+        self.pending = deque()
 
-    def _worker(self):
-        try:
-            while True:
-                item = self.q.get()
-                if item is None:
-                    self.q.task_done()
-                    return
-                idx0, arr = item
-                if self.clamp_half:
-                    # float16 overflows to inf above 65504; keep half EXRs finite
-                    arr = np.clip(arr, -65504.0, 65504.0)
-                for j in range(arr.shape[0]):
-                    out_path = os.path.join(
-                        self.dir_path, f"{self.frame_name}_{idx0 + j:06d}.{self.file_format}")
-                    frame = np.ascontiguousarray(arr[j])
-                    if frame.shape[-1] == 1:
-                        frame = frame[..., 0]
-                    if self.file_format == "png":
-                        frame = np.clip(frame, 0, 1)
-                        if self.png_rgb_bits == 10 and self.channels >= 3:
-                            # Expand RGB back to the full PNG range. Leave alpha untouched.
-                            rgb = frame[..., :3]
-                            rgb[:] = np.rint(rgb * 1023) / 1023
-                        frame = np.rint(frame * 65535).astype(np.uint16)
-                    if not imwrite_unicode(out_path, frame, self.imwrite_params):
-                        raise RuntimeError(f"cv2.imwrite failed: {out_path}")
-                self.q.task_done()
-        except Exception as exc:
-            self.err = exc
-
-    def _enqueue(self, item):
-        # A failed disk write can leave a full queue with no consumer.
-        while self.err is None:
-            try:
-                self.q.put(item, timeout=0.1)
-                return
-            except queue.Full:
-                continue
-        raise self.err
+    def _write_frame(self, index, frame):
+        out_path = os.path.join(
+            self.dir_path, f"{self.frame_name}_{index:06d}.{self.file_format}")
+        if self.clamp_half:
+            frame = np.clip(frame, -65504.0, 65504.0)
+        frame = np.ascontiguousarray(frame)
+        if frame.shape[-1] == 1:
+            frame = frame[..., 0]
+        if self.file_format == "png":
+            frame = np.clip(frame, 0, 1)
+            if self.png_rgb_bits == 10 and self.channels >= 3:
+                # Expand RGB back to the full PNG range. Leave alpha untouched.
+                rgb = frame[..., :3]
+                rgb[:] = np.rint(rgb * 1023) / 1023
+            frame = np.rint(frame * 65535).astype(np.uint16)
+        if not imwrite_unicode(out_path, frame, self.imwrite_params):
+            raise RuntimeError(f"cv2.imwrite failed: {out_path}")
 
     def write_many(self, frames: np.ndarray):
-        if self.err is not None:
-            raise self.err
         arr = np.ascontiguousarray(frames)
         if arr.ndim != 4 or arr.shape[-1] != self.channels:
             raise ValueError(
@@ -819,17 +810,19 @@ class ImageSequenceWriter:
                 f"{self.channels} channels, got {arr.shape}")
         if arr.dtype != np.float32:
             raise ValueError(f"expected float32 frames, got {arr.dtype}")
-        self._enqueue((self.frame_idx, arr))
-        self.frame_idx += arr.shape[0]
+        for frame in arr:
+            if len(self.pending) >= self.limit:
+                self.pending.popleft().result()
+            self.pending.append(self.pool.submit(self._write_frame, self.frame_idx, frame))
+            self.frame_idx += 1
 
     def write(self, frame: np.ndarray):
         self.write_many(frame[None])
 
     def release(self):
-        self._enqueue(None)
-        self.thread.join()
-        if self.err is not None:
-            raise self.err
+        self.pool.shutdown(wait=True)
+        while self.pending:
+            self.pending.popleft().result()
 
 
 # Keep the original public name for callers using EXR defaults.

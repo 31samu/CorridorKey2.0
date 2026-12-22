@@ -4,7 +4,7 @@ import json
 import os
 import sys
 import tempfile
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -648,13 +648,6 @@ def _build_foundation_inputs(rgb_bt: torch.Tensor):
     )
 
 
-def _next_or_none(iterator):
-    try:
-        return next(iterator)
-    except StopIteration:
-        return None
-
-
 def _close_memmap(arr) -> None:
     if arr is None:
         return
@@ -666,96 +659,86 @@ def _close_memmap(arr) -> None:
             pass
 
 
+def _prepass_batches(chunks, count, rvm_chunk, foundation_chunk):
+    """Share decoded frames while retaining both models' original batch boundaries."""
+    sizes = {"rvm": rvm_chunk, "vfm": foundation_chunk}
+    active = {name: size for name, size in sizes.items() if size}
+    read_size = min(active.values())
+    # Only the larger batch needs reassembly. Reuse the reader's tensor for
+    # the smaller one (or both when the two batch sizes match).
+    pending = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(next, chunks, None)
+        while (item := future.result()) is not None:
+            future = pool.submit(next, chunks, None)
+            start, _, display = item
+            for name, size in active.items():
+                if size == read_size:
+                    yield name, start, display
+                    continue
+                for end, frame in enumerate(display, start + 1):
+                    pending.append(frame)
+                    if len(pending) == size or end == count:
+                        yield name, end - len(pending), torch.stack(pending)
+                        pending.clear()
+
+
 @torch.no_grad()
-def precompute_rvm_to_memmap(model, source, meta, rvm_path: Path,
-                             *, chunk: int, reader_kind: str):
-    assert model.foundations.rvm is not None
-    device = next(model.foundations.rvm.parameters()).device
-    T_all = int(meta["num_frames"])
+def precompute_features(model, source, meta, *, reader_kind, rvm_path, rvm_chunk,
+                        foundation_prefix, foundation_chunk):
+    device = next(model.foundations.parameters()).device
+    count = int(meta["num_frames"])
     H, W = meta["shape_hw"]
-    H_e, W_e = H // 4, W // 4
-    D = model.foundations.rvm.embed_dim
-    h_e, w_e = H_e // 16, W_e // 16
-    print(f"    RVM continuous prepass: T={T_all}, chunk={chunk}, "
-          f"input={W_e}x{H_e}, grid={w_e}x{h_e}")
-    out = np.memmap(rvm_path, dtype=np.float16, mode="w+",
-                    shape=(T_all, D, h_e, w_e))
+    h64, w64 = H // 64, W // 64
+    paths = None
+    rvm_out = moge_out = cradio_out = None
+    chunks = batches = None
     try:
-        mean = model.foundations.rvm_mean.view(1, 1, -1, 1, 1).float().cpu()
-        std = model.foundations.rvm_std.view(1, 1, -1, 1, 1).float().cpu().clamp(min=1e-6)
-        if reader_kind == "video":
-            chunks = iter_video_frame_chunks(str(source), meta, chunk_size=chunk, need_model=False)
-        else:
-            chunks = iter_frame_dir_chunks(str(source), meta, chunk_size=chunk, need_model=False)
-        state = None
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(_next_or_none, chunks)
-            while True:
-                item = future.result()
-                if item is None:
-                    break
-                future = pool.submit(_next_or_none, chunks)
-                t0, _model, display = item
-                Tc = display.shape[0]
-                # Keep Metal uploads synchronous. Asynchronous transfers produced
-                # non-finite output pixels in end-to-end inference tests.
-                rgb = display.unsqueeze(0).to(device, non_blocking=device.type == "cuda").float()
+        if rvm_path is not None:
+            print(f"    RVM continuous prepass: T={count}, chunk={rvm_chunk}")
+            dim = model.foundations.rvm.embed_dim
+            rvm_out = np.memmap(rvm_path, dtype=np.float16, mode="w+",
+                                shape=(count, dim, h64, w64))
+            mean = model.foundations.rvm_mean.view(1, 1, -1, 1, 1).float().cpu()
+            std = model.foundations.rvm_std.view(1, 1, -1, 1, 1).float().cpu().clamp(min=1e-6)
+            state = None
+        if foundation_prefix is not None:
+            print(f"    frozen VFM prepass: T={count}, grid={w64}x{h64}, chunk={foundation_chunk}")
+            cradio = int(getattr(model.stage1, "cradio_dim", None) or model.foundations.cradio_dim)
+            moge = int(getattr(model.stage1, "moge_dim", None) or model.foundations.moge_dim)
+            if moge <= 0:
+                raise RuntimeError("MoGe is required for this model")
+            paths = {"moge": f"{foundation_prefix}_moge.f32",
+                     "moge_shape": (count, moge, h64, w64)}
+            moge_out = np.memmap(paths["moge"], dtype=np.float32, mode="w+",
+                                 shape=paths["moge_shape"])
+            if cradio > 0:
+                paths.update(cradio=f"{foundation_prefix}_cradio.f32",
+                             cradio_shape=(count, cradio, h64, w64))
+                cradio_out = np.memmap(paths["cradio"], dtype=np.float32, mode="w+",
+                                       shape=paths["cradio_shape"])
+
+        read = iter_video_frame_chunks if reader_kind == "video" else iter_frame_dir_chunks
+        rvm_chunk = rvm_chunk if rvm_out is not None else 0
+        foundation_chunk = foundation_chunk if paths is not None else 0
+        chunks = read(str(source), meta, chunk_size=min(n for n in (rvm_chunk, foundation_chunk) if n),
+                      need_model=False)
+        batches = _prepass_batches(chunks, count, rvm_chunk, foundation_chunk)
+        for name, t0, display in batches:
+            Tc = display.shape[0]
+            # Metal uploads must remain synchronous to avoid non-finite output pixels.
+            rgb = display.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
+            if name == "rvm":
                 rgb_rvm = F.interpolate(
-                    rgb.reshape(Tc, 3, H, W), size=(H_e, W_e),
+                    rgb.float().reshape(Tc, 3, H, W), size=(H // 4, W // 4),
                     mode="bilinear", align_corners=False,
-                ).reshape(1, Tc, 3, H_e, W_e).clamp(0.0, 1.0)
+                ).reshape(1, Tc, 3, H // 4, W // 4).clamp(0.0, 1.0)
                 with torch.autocast(device.type, dtype=torch.bfloat16):
                     feats, state = model.foundations.rvm(rgb_rvm, state=state)
                 feats_cpu = (feats.float().cpu() - mean) / std
-                out[t0:t0 + Tc] = feats_cpu[0].numpy().astype(np.float16)
-                del rgb, rgb_rvm, feats, feats_cpu, display
-        out.flush()
-    finally:
-        _close_memmap(out)
-        del out
-    empty_cache(device)
-
-
-@torch.no_grad()
-def precompute_foundations_to_memmap(model, source, meta, prefix: Path,
-                                     *, chunk: int, reader_kind: str):
-    device = next(model.foundations.parameters()).device
-    T_all = int(meta["num_frames"])
-    H, W = meta["shape_hw"]
-    h64, w64 = H // 64, W // 64
-    C_cradio = int(getattr(model.stage1, "cradio_dim", None) or model.foundations.cradio_dim)
-    C_moge = int(getattr(model.stage1, "moge_dim", None) or model.foundations.moge_dim)
-    if C_moge <= 0:
-        raise RuntimeError("MoGe is required for this model")
-    paths = {
-        "moge": str(prefix) + "_moge.f32",
-        "moge_shape": (T_all, C_moge, h64, w64),
-    }
-    moge_out = None
-    cradio_out = None
-    try:
-        moge_out = np.memmap(paths["moge"], dtype=np.float32, mode="w+",
-                             shape=paths["moge_shape"])
-        if C_cradio > 0:
-            paths["cradio"] = str(prefix) + "_cradio.f32"
-            paths["cradio_shape"] = (T_all, C_cradio, h64, w64)
-            cradio_out = np.memmap(paths["cradio"], dtype=np.float32, mode="w+",
-                                   shape=paths["cradio_shape"])
-        print(f"    frozen VFM prepass: T={T_all}, grid={w64}x{h64}, chunk={chunk}")
-        if reader_kind == "video":
-            chunks = iter_video_frame_chunks(str(source), meta, chunk_size=chunk, need_model=False)
-        else:
-            chunks = iter_frame_dir_chunks(str(source), meta, chunk_size=chunk, need_model=False)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(_next_or_none, chunks)
-            while True:
-                item = future.result()
-                if item is None:
-                    break
-                future = pool.submit(_next_or_none, chunks)
-                t0, _model, display = item
-                Tc = display.shape[0]
-                rgb = display.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
+                rvm_out[t0:t0 + Tc] = feats_cpu[0].numpy().astype(np.float16)
+                del rgb_rvm, feats, feats_cpu
+            else:
                 rgb_radio, rgb_moge = _build_foundation_inputs(rgb)
                 with torch.autocast(device.type, dtype=torch.bfloat16):
                     ff = model.foundations(
@@ -765,14 +748,18 @@ def precompute_foundations_to_memmap(model, source, meta, prefix: Path,
                 moge_out[t0:t0 + Tc] = ff["moge"].float().cpu().numpy()
                 if cradio_out is not None:
                     cradio_out[t0:t0 + Tc] = ff["cradio"].float().cpu().numpy()
-                del rgb, rgb_radio, rgb_moge, ff, display
-        moge_out.flush()
-        if cradio_out is not None:
-            cradio_out.flush()
+                del rgb_radio, rgb_moge, ff
+            del rgb, display
+        for output in (rvm_out, moge_out, cradio_out):
+            if output is not None:
+                output.flush()
     finally:
-        _close_memmap(moge_out)
-        _close_memmap(cradio_out)
-        del moge_out, cradio_out
+        if batches is not None:
+            batches.close()
+        if chunks is not None:
+            chunks.close()
+        for output in (rvm_out, moge_out, cradio_out):
+            _close_memmap(output)
     empty_cache(device)
     return paths
 
@@ -872,7 +859,9 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                 cradio_map = np.memmap(foundation_paths["cradio"], dtype=np.float32,
                                        mode="r", shape=tuple(foundation_paths["cradio_shape"]))
 
-        reader = reader_cls(str(source), meta)
+        reader = (reader_cls(str(source), meta, model_only=True)
+                  if reader_kind == "frame_dir" and foundation_paths is not None
+                  else reader_cls(str(source), meta))
         hint_reader = make_hint_reader(full_hint_video_path, meta)
         for i, t0 in enumerate(starts):
             t1 = min(t0 + chunk, T_all)
@@ -1197,6 +1186,7 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
     checker = make_checker(H_out, W_out)
     checker_t = torch.from_numpy(checker)
     writers = {}
+    writer_cleanup = ExitStack()
     suffix = {
         "alpha": "alpha",
         "fg": "fg",
@@ -1225,6 +1215,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 writers[name] = ThreadedVideoWriter(
                     os.path.join(output_dir, f"{clip_name}_{suffix[name]}{ext}"),
                     fps, (W_out, H_out), writer_cfg, channels=channels, color_trc=color_trc)
+
+            writer_cleanup.callback(writers[name].release)
 
         # Write settings log file in the output folder
         settings_path = os.path.join(output_dir, f"{clip_name}_settings.txt")
@@ -1278,25 +1270,22 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
         ):
             safe_remove(p)
         rvm_dim = None
+        rvm_feat_path = None
         if model.foundations.rvm is not None:
             rvm_dim = model.foundations.rvm.embed_dim
-            precompute_rvm_to_memmap(
-                model, input_path, meta, rvm_path,
-                chunk=max(1, min(int(cfg.hann_chunk), 8)),
-                reader_kind=reader_kind)
             rvm_feat_path = rvm_path
-        else:
-            rvm_feat_path = None
         foundation_paths = None
-        if cfg.low_vram:
+        if cfg.low_vram or rvm_feat_path is not None:
             foundation_chunk = max(1, int(cfg.low_vram_foundation_chunk))
             if (device.type == "mps" and getattr(model, "_mps_optimized", False)
                     and H * W <= 1280 * 768):
                 foundation_chunk = max(foundation_chunk, 4)
-            foundation_paths = precompute_foundations_to_memmap(
-                model, input_path, meta, foundation_prefix,
-                chunk=foundation_chunk,
-                reader_kind=reader_kind)
+            foundation_paths = precompute_features(
+                model, input_path, meta, reader_kind=reader_kind, rvm_path=rvm_feat_path,
+                rvm_chunk=max(1, min(int(cfg.hann_chunk), 8)),
+                foundation_prefix=foundation_prefix if cfg.low_vram else None,
+                foundation_chunk=foundation_chunk)
+        if cfg.low_vram:
             if release_stages:
                 model.foundations = None
             else:
@@ -1371,7 +1360,10 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 baton_path, dtype=np.float16, mode="r",
                 shape=(T_all, d_16, H // 16, W // 16))
             use_cached = cached_model_frames is not None and all(f is not None for f in cached_model_frames)
-            reader = None if use_cached else reader_cls(input_path, meta)
+            reader = None
+            if not use_cached:
+                reader = (reader_cls(input_path, meta, model_only=True) if is_dir
+                          else reader_cls(input_path, meta))
             try:
                 for t0 in range(0, T_all, stage2_batch):
                     t1 = min(T_all, t0 + stage2_batch)
@@ -1398,14 +1390,15 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 _close_memmap(baton)
                 del baton, cached_model_frames
     finally:
-        for writer in writers.values():
-            writer.release()
-        safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_rvm_feat.f16")
-        safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_baton.f16")
-        safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_foundation_cradio.f32")
-        safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_foundation_moge.f32")
-        if device.type == "mps":
-            _clear_mps_index_caches()
-        empty_cache(device)
+        try:
+            writer_cleanup.close()
+        finally:
+            safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_rvm_feat.f16")
+            safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_baton.f16")
+            safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_foundation_cradio.f32")
+            safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_foundation_moge.f32")
+            if device.type == "mps":
+                _clear_mps_index_caches()
+            empty_cache(device)
     print(f"  wrote {len(writers)} output video(s) for {clip_name} "
           f"({T_all} frames @ {W_out}x{H_out})")

@@ -40,7 +40,7 @@ def test_frame_reader_reuses_overlapping_windows(monkeypatch):
             assert model.dtype == torch.bfloat16
             assert model[:, 0, 0, 0].tolist() == [i + 0.125 for i in range(start, start + 4)]
             assert torch.equal(display, -model) and torch.equal(review, display)
-        assert calls == list(range(5))
+        assert sorted(calls) == list(range(5))
     finally:
         reader.close()
 
