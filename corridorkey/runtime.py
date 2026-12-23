@@ -325,6 +325,15 @@ def _prepare_mps_stage_buffers(stage: torch.nn.Module, *, fuse_swiglu: bool) -> 
             c3 = 3 * module.dim
             wp = module.dw.weight.detach().reshape(c3, 49).t().contiguous()
             module.register_buffer("_w_packed", wp, persistent=False)
+        elif (fuse_swiglu and cls == "Downsample4"
+              and module.conv.kernel_size == (8, 8) and module.conv.stride == (4, 4)
+              and module.conv.padding == (2, 2) and module.conv.groups == 1
+              and module.conv.weight.dtype == torch.float16):
+            _, in_c, kh, kw = module.conv.weight.shape
+            wt = module.conv.weight.detach().flatten(1).t().contiguous()
+            module.register_buffer("_w_t", wt, persistent=False)
+            module.conv.weight = torch.nn.Parameter(
+                wt.t().unflatten(1, (in_c, kh, kw)), requires_grad=False)
         elif (fuse_swiglu and cls == "SwiGLU" and getattr(module, "dw", None) is None
               and module.w_gate.weight.numel() >= 500_000):
             hidden = module.w_gate.weight.shape[0]
@@ -362,6 +371,36 @@ def _clear_foundation_caches(foundations) -> None:
             cache.clear()
 
 
+def _prepare_mps_rvm_buffers(rvm: torch.nn.Module) -> None:
+    """Fuse RVM self-attention query/key/value linears into zero-copy QKV views."""
+    for mod in rvm.modules():
+        if mod.__class__.__name__ != "_MHA":
+            continue
+        if (hasattr(mod, "query") and hasattr(mod, "key") and hasattr(mod, "value")
+                and mod.query.weight.shape == mod.key.weight.shape == mod.value.weight.shape):
+            dim = mod.query.weight.shape[0]
+            w_qkv = torch.cat((
+                mod.query.weight.detach(),
+                mod.key.weight.detach(),
+                mod.value.weight.detach(),
+            ), dim=0).contiguous()
+            mod.register_buffer("_w_qkv", w_qkv, persistent=False)
+            mod.query.weight = torch.nn.Parameter(w_qkv[:dim], requires_grad=False)
+            mod.key.weight = torch.nn.Parameter(w_qkv[dim:2 * dim], requires_grad=False)
+            mod.value.weight = torch.nn.Parameter(w_qkv[2 * dim:], requires_grad=False)
+            if (mod.query.bias is not None and mod.key.bias is not None
+                    and mod.value.bias is not None):
+                b_qkv = torch.cat((
+                    mod.query.bias.detach(),
+                    mod.key.bias.detach(),
+                    mod.value.bias.detach(),
+                ), dim=0).contiguous()
+                mod.register_buffer("_b_qkv", b_qkv, persistent=False)
+                mod.query.bias = torch.nn.Parameter(b_qkv[:dim], requires_grad=False)
+                mod.key.bias = torch.nn.Parameter(b_qkv[dim:2 * dim], requires_grad=False)
+                mod.value.bias = torch.nn.Parameter(b_qkv[2 * dim:], requires_grad=False)
+
+
 def _prepare_mps_foundations(foundations, *, bf16: bool, fp16: bool = False):
     foundations.requires_grad_(False)
     # FrozenFoundations calls only the MoGe encoder. Avoid moving the
@@ -372,18 +411,23 @@ def _prepare_mps_foundations(foundations, *, bf16: bool, fp16: bool = False):
             setattr(moge, name, None)
     if fp16 or bf16:
         cradio = getattr(foundations, "cradio", None)
-        if fp16 and cradio is not None:
-            # Keep MoGe and RVM on BF16 while running C-RADIO in FP16 for
-            # higher throughput and closer parity with FP32.
-            for child_name, child in foundations.named_children():
-                if child_name != "cradio" and child is not None:
-                    _convert_linear_conv_bf16(child)
-            if not getattr(cradio, "_mps_fp16", False):
+        rvm = getattr(foundations, "rvm", None)
+        if fp16:
+            # Run all three frozen backbones in native FP16 on MPS (faster and
+            # closer to FP32 than BF16 on Apple Silicon), keeping wrapper stats FP32.
+            if cradio is not None and not getattr(cradio, "_mps_fp16", False):
                 cradio.half()
                 cond = getattr(cradio, "input_conditioner", None)
                 if cond is not None and hasattr(cond, "dtype"):
                     cond.dtype = torch.float16
                 cradio._mps_fp16 = True
+            if moge is not None and not getattr(moge, "_mps_fp16", False):
+                moge.half()
+                moge._mps_fp16 = True
+            if rvm is not None and not getattr(rvm, "_mps_fp16", False):
+                rvm.half()
+                _prepare_mps_rvm_buffers(rvm)
+                rvm._mps_fp16 = True
         else:
             _convert_linear_conv_bf16(foundations)
         prepacked = cradio.__dict__.pop("_prepacked_buffers", None) if cradio is not None else None
@@ -439,6 +483,11 @@ def _collect_stage_stream_plan(stage1, stage2, *, fp16: bool, bf16: bool):
                     if mod.w_gate.bias is not None and mod.w_up.bias is not None:
                         fused_keys.add(base + "w_gate.bias")
                         fused_keys.add(base + "w_up.bias")
+                elif (mod.__class__.__name__ == "Downsample4"
+                      and mod.conv.kernel_size == (8, 8) and mod.conv.stride == (4, 4)
+                      and mod.conv.padding == (2, 2) and mod.conv.groups == 1):
+                    base = f"{prefix}.{mname}." if mname else f"{prefix}."
+                    fused_keys.add(base + "conv.weight")
 
     def target_dtype_fn(key: str, src_dtype: torch.dtype) -> torch.dtype:
         if src_dtype != torch.float32:
@@ -682,46 +731,116 @@ def _close_memmap(arr) -> None:
             pass
 
 
-def _prepass_batches(chunks, count, rvm_chunk, foundation_chunk):
-    """Share decoded frames while retaining both models' original batch boundaries."""
+def _prepass_batches(chunks, count, rvm_chunk, foundation_chunk, *,
+                     H: int = 0, W: int = 0, pre_resize_cpu: bool = False,
+                     cached_model_frames: list | None = None):
+    """Share decoded frames while retaining both models' original batch boundaries.
+
+    When `pre_resize_cpu=True`, downsamples display frames on CPU inside the
+    background worker thread so Metal never uploads full-res display tensors or
+    bounces non-divisible MoGe resizes back through CPU.
+    """
     sizes = {"rvm": rvm_chunk, "vfm": foundation_chunk}
     active = {name: size for name, size in sizes.items() if size}
     read_size = min(active.values())
-    # Only the larger batch needs reassembly. Reuse the reader's tensor for
-    # the smaller one (or both when the two batch sizes match).
-    pending = []
+    h4, w4 = H // 4, W // 4
+    hm, wm = (H * 7) // 32, (W * 7) // 32
+
+    def _prepare_next():
+        item = next(chunks, None)
+        if item is None:
+            return None
+        start, model_chunk, display = item
+        if cached_model_frames is not None and model_chunk is not None:
+            for j in range(model_chunk.shape[0]):
+                cached_model_frames[start + j] = model_chunk[j].clone()
+        if not pre_resize_cpu:
+            return start, display, None, None, None
+        disp_f = display.float()
+        rvm_small = (
+            F.interpolate(disp_f, size=(h4, w4), mode="bilinear", align_corners=False).clamp(0.0, 1.0)
+            if rvm_chunk else None
+        )
+        if foundation_chunk:
+            radio_small = F.interpolate(disp_f, size=(h4, w4), mode="area")
+            moge_small = F.interpolate(disp_f, size=(hm, wm), mode="area")
+        else:
+            radio_small = moge_small = None
+        return start, None, rvm_small, radio_small, moge_small
+
+    pending_rvm = []
+    pending_vfm_radio = []
+    pending_vfm_moge = []
+    pending_display = []
     with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(next, chunks, None)
+        future = pool.submit(_prepare_next)
         while (item := future.result()) is not None:
-            future = pool.submit(next, chunks, None)
-            start, _, display = item
-            for name, size in active.items():
+            future = pool.submit(_prepare_next)
+            start, display, rvm_small, radio_small, moge_small = item
+            if not pre_resize_cpu:
+                for name, size in active.items():
+                    if size == read_size:
+                        yield name, start, display
+                        continue
+                    for end, frame in enumerate(display, start + 1):
+                        pending_display.append(frame)
+                        if len(pending_display) == size or end == count:
+                            yield name, end - len(pending_display), torch.stack(pending_display)
+                            pending_display.clear()
+                continue
+            if "vfm" in active:
+                size = active["vfm"]
                 if size == read_size:
-                    yield name, start, display
-                    continue
-                for end, frame in enumerate(display, start + 1):
-                    pending.append(frame)
-                    if len(pending) == size or end == count:
-                        yield name, end - len(pending), torch.stack(pending)
-                        pending.clear()
+                    yield "vfm", start, (radio_small, moge_small)
+                else:
+                    for j in range(radio_small.shape[0]):
+                        end = start + j + 1
+                        pending_vfm_radio.append(radio_small[j])
+                        pending_vfm_moge.append(moge_small[j])
+                        if len(pending_vfm_radio) == size or end == count:
+                            yield "vfm", end - len(pending_vfm_radio), (
+                                torch.stack(pending_vfm_radio),
+                                torch.stack(pending_vfm_moge),
+                            )
+                            pending_vfm_radio.clear()
+                            pending_vfm_moge.clear()
+            if "rvm" in active:
+                size = active["rvm"]
+                if size == read_size:
+                    yield "rvm", start, rvm_small
+                else:
+                    for j in range(rvm_small.shape[0]):
+                        end = start + j + 1
+                        pending_rvm.append(rvm_small[j])
+                        if len(pending_rvm) == size or end == count:
+                            yield "rvm", end - len(pending_rvm), torch.stack(pending_rvm)
+                            pending_rvm.clear()
 
 
 @torch.no_grad()
 def precompute_features(model, source, meta, *, reader_kind, rvm_path, rvm_chunk,
-                        foundation_prefix, foundation_chunk):
+                        foundation_prefix, foundation_chunk,
+                        cached_model_frames: list | None = None,
+                        in_memory: bool = False):
     device = next(model.foundations.parameters()).device
     count = int(meta["num_frames"])
     H, W = meta["shape_hw"]
     h64, w64 = H // 64, W // 64
     paths = None
     rvm_out = moge_out = cradio_out = None
+    rvm_tensor = moge_tensor = cradio_tensor = None
     chunks = batches = None
+    pre_resize_cpu = device.type == "mps"
+    use_rvm_fp16 = device.type == "mps" and getattr(model.foundations.rvm, "_mps_fp16", False)
     try:
         if rvm_path is not None:
             print(f"    RVM continuous prepass: T={count}, chunk={rvm_chunk}")
             dim = model.foundations.rvm.embed_dim
-            rvm_out = np.memmap(rvm_path, dtype=np.float16, mode="w+",
-                                shape=(count, dim, h64, w64))
+            if in_memory:
+                rvm_tensor = torch.empty((count, dim, h64, w64), dtype=torch.float16)
+            else:
+                rvm_out = np.memmap(rvm_path, dtype=np.float16, mode="w+",
+                                    shape=(count, dim, h64, w64))
             mean = model.foundations.rvm_mean.view(1, 1, -1, 1, 1).float().cpu()
             std = model.foundations.rvm_std.view(1, 1, -1, 1, 1).float().cpu().clamp(min=1e-6)
             state = None
@@ -731,48 +850,96 @@ def precompute_features(model, source, meta, *, reader_kind, rvm_path, rvm_chunk
             moge = int(getattr(model.stage1, "moge_dim", None) or model.foundations.moge_dim)
             if moge <= 0:
                 raise RuntimeError("MoGe is required for this model")
-            paths = {"moge": f"{foundation_prefix}_moge.f32",
-                     "moge_shape": (count, moge, h64, w64)}
-            moge_out = np.memmap(paths["moge"], dtype=np.float32, mode="w+",
-                                 shape=paths["moge_shape"])
-            if cradio > 0:
-                paths.update(cradio=f"{foundation_prefix}_cradio.f32",
-                             cradio_shape=(count, cradio, h64, w64))
-                cradio_out = np.memmap(paths["cradio"], dtype=np.float32, mode="w+",
-                                       shape=paths["cradio_shape"])
+            if in_memory:
+                moge_tensor = torch.empty((count, moge, h64, w64), dtype=torch.float16)
+                paths = {"moge_tensor": moge_tensor, "moge_shape": (count, moge, h64, w64)}
+                if cradio > 0:
+                    cradio_tensor = torch.empty((count, cradio, h64, w64), dtype=torch.float16)
+                    paths.update(cradio_tensor=cradio_tensor,
+                                 cradio_shape=(count, cradio, h64, w64))
+            else:
+                paths = {"moge": f"{foundation_prefix}_moge.f32",
+                         "moge_shape": (count, moge, h64, w64)}
+                moge_out = np.memmap(paths["moge"], dtype=np.float32, mode="w+",
+                                     shape=paths["moge_shape"])
+                if cradio > 0:
+                    paths.update(cradio=f"{foundation_prefix}_cradio.f32",
+                                 cradio_shape=(count, cradio, h64, w64))
+                    cradio_out = np.memmap(paths["cradio"], dtype=np.float32, mode="w+",
+                                           shape=paths["cradio_shape"])
+        if rvm_tensor is not None:
+            if paths is None:
+                paths = {}
+            paths["rvm_tensor"] = rvm_tensor
 
         read = iter_video_frame_chunks if reader_kind == "video" else iter_frame_dir_chunks
-        rvm_chunk = rvm_chunk if rvm_out is not None else 0
-        foundation_chunk = foundation_chunk if paths is not None else 0
+        need_rvm = rvm_out is not None or rvm_tensor is not None
+        need_vfm = moge_out is not None or moge_tensor is not None
+        rvm_chunk = rvm_chunk if need_rvm else 0
+        foundation_chunk = foundation_chunk if need_vfm else 0
         chunks = read(str(source), meta, chunk_size=min(n for n in (rvm_chunk, foundation_chunk) if n),
-                      need_model=False)
-        batches = _prepass_batches(chunks, count, rvm_chunk, foundation_chunk)
-        for name, t0, display in batches:
-            Tc = display.shape[0]
-            # Metal uploads must remain synchronous to avoid non-finite output pixels.
-            rgb = display.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
+                      need_model=cached_model_frames is not None)
+        batches = _prepass_batches(
+            chunks, count, rvm_chunk, foundation_chunk,
+            H=H, W=W, pre_resize_cpu=pre_resize_cpu,
+            cached_model_frames=cached_model_frames,
+        )
+        for name, t0, payload in batches:
             if name == "rvm":
-                rgb_rvm = F.interpolate(
-                    rgb.float().reshape(Tc, 3, H, W), size=(H // 4, W // 4),
-                    mode="bilinear", align_corners=False,
-                ).reshape(1, Tc, 3, H // 4, W // 4).clamp(0.0, 1.0)
-                with torch.autocast(device.type, dtype=torch.bfloat16):
-                    feats, state = model.foundations.rvm(rgb_rvm, state=state)
-                feats_cpu = (feats.float().cpu() - mean) / std
-                rvm_out[t0:t0 + Tc] = feats_cpu[0].numpy().astype(np.float16)
+                if pre_resize_cpu:
+                    Tc = payload.shape[0]
+                    rgb_rvm = payload.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
+                else:
+                    Tc = payload.shape[0]
+                    rgb = payload.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
+                    rgb_rvm = F.interpolate(
+                        rgb.float().reshape(Tc, 3, H, W), size=(H // 4, W // 4),
+                        mode="bilinear", align_corners=False,
+                    ).reshape(1, Tc, 3, H // 4, W // 4).clamp(0.0, 1.0)
+                    del rgb
+                if use_rvm_fp16:
+                    feats, state = model.foundations.rvm(rgb_rvm.half(), state=state)
+                else:
+                    with torch.autocast(device.type, dtype=torch.bfloat16):
+                        feats, state = model.foundations.rvm(rgb_rvm, state=state)
+                feats_cpu = (feats.contiguous().float().cpu() - mean) / std
+                if rvm_tensor is not None:
+                    rvm_tensor[t0:t0 + Tc] = feats_cpu[0].half()
+                else:
+                    rvm_out[t0:t0 + Tc] = feats_cpu[0].numpy().astype(np.float16)
                 del rgb_rvm, feats, feats_cpu
             else:
-                rgb_radio, rgb_moge = _build_foundation_inputs(rgb)
-                with torch.autocast(device.type, dtype=torch.bfloat16):
-                    ff = model.foundations(
-                        rgb_cradio=rgb_radio.reshape(Tc, 3, *rgb_radio.shape[-2:]),
-                        rgb_moge=rgb_moge.reshape(Tc, 3, *rgb_moge.shape[-2:]),
-                    )
-                moge_out[t0:t0 + Tc] = ff["moge"].float().cpu().numpy()
-                if cradio_out is not None:
-                    cradio_out[t0:t0 + Tc] = ff["cradio"].float().cpu().numpy()
+                if pre_resize_cpu:
+                    radio_cpu, moge_cpu = payload
+                    Tc = radio_cpu.shape[0]
+                    rgb_radio = radio_cpu.to(device, non_blocking=device.type == "cuda")
+                    rgb_moge = moge_cpu.to(device, non_blocking=device.type == "cuda")
+                else:
+                    Tc = payload.shape[0]
+                    rgb = payload.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
+                    rgb_radio, rgb_moge = _build_foundation_inputs(rgb)
+                    rgb_radio = rgb_radio.reshape(Tc, 3, *rgb_radio.shape[-2:])
+                    rgb_moge = rgb_moge.reshape(Tc, 3, *rgb_moge.shape[-2:])
+                    del rgb
+                use_vfm_fp16 = (
+                    device.type == "mps"
+                    and getattr(model.foundations.moge, "_mps_fp16", False)
+                    and (model.foundations.cradio is None
+                         or getattr(model.foundations.cradio, "_mps_fp16", False))
+                )
+                ctx = nullcontext() if use_vfm_fp16 else torch.autocast(device.type, dtype=torch.bfloat16)
+                with ctx:
+                    ff = model.foundations(rgb_cradio=rgb_radio, rgb_moge=rgb_moge)
+                if moge_tensor is not None:
+                    moge_tensor[t0:t0 + Tc] = ff["moge"].half().cpu()
+                    if cradio_tensor is not None:
+                        cradio_tensor[t0:t0 + Tc] = ff["cradio"].half().cpu()
+                else:
+                    moge_out[t0:t0 + Tc] = ff["moge"].float().cpu().numpy()
+                    if cradio_out is not None:
+                        cradio_out[t0:t0 + Tc] = ff["cradio"].float().cpu().numpy()
                 del rgb_radio, rgb_moge, ff
-            del rgb, display
+            del payload
         for output in (rvm_out, moge_out, cradio_out):
             if output is not None:
                 output.flush()
@@ -838,6 +1005,7 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                        carry_hint_quality: float,
                        on_baton_frames,
                        cached_model_frames: list | None = None,
+                       cached_batons: list | None = None,
                        rvm_dim: int | None = None):
     device = next(model.stage1.parameters()).device
     T_all = int(meta["num_frames"])
@@ -847,17 +1015,29 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
     starts = window_starts(T_all, chunk, stride)
     overlap = max(0, chunk - stride)
     baton_fp16 = rvm_map = cradio_map = moge_map = None
+    rvm_tensor = moge_tensor = cradio_tensor = None
     reader = hint_reader = None
     live_acc = {}
     live_w = {}
     carry_cache = {}
     stage2_frame_cache = {}
+    has_vfm_precomputed = (
+        foundation_paths is not None
+        and ("moge" in foundation_paths or "moge_tensor" in foundation_paths)
+    )
+    use_predecoded_model = (
+        cached_model_frames is not None
+        and has_vfm_precomputed
+        and all(f is not None for f in cached_model_frames)
+    )
 
     def flush_before(t_limit: int):
         ready = []
         for k in sorted(k for k in live_acc if k < t_limit):
             frame = (live_acc.pop(k) / max(live_w.pop(k), 1e-6)).astype(np.float16)
-            if on_baton_frames is None:
+            if cached_batons is not None:
+                cached_batons[k] = frame
+            elif on_baton_frames is None:
                 baton_fp16[k] = frame
             else:
                 model_frame = stage2_frame_cache.pop(k)
@@ -866,141 +1046,275 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
             on_baton_frames(ready)
 
     try:
-        if on_baton_frames is None:
+        if on_baton_frames is None and cached_batons is None:
             baton_fp16 = np.memmap(baton_path, dtype=np.float16, mode="w+",
                                    shape=(T_all, d_16, h16, w16))
         print(f"    Hann stage1: chunk={chunk}, stride={stride}, "
               f"windows={len(starts)}, baton_grid={w16}x{h16}")
 
-        if rvm_path is not None:
+        if foundation_paths is not None and "rvm_tensor" in foundation_paths:
+            rvm_tensor = foundation_paths["rvm_tensor"]
+        elif rvm_path is not None:
             D = rvm_dim if rvm_dim is not None else model.foundations.rvm.embed_dim
             rvm_map = np.memmap(rvm_path, dtype=np.float16, mode="r",
                                 shape=(T_all, D, H // 64, W // 64))
-        if foundation_paths is not None:
-            moge_map = np.memmap(foundation_paths["moge"], dtype=np.float32,
-                                 mode="r", shape=tuple(foundation_paths["moge_shape"]))
-            if model.stage1.cradio_dim > 0:
-                cradio_map = np.memmap(foundation_paths["cradio"], dtype=np.float32,
-                                       mode="r", shape=tuple(foundation_paths["cradio_shape"]))
+        if has_vfm_precomputed:
+            if "moge_tensor" in foundation_paths:
+                moge_tensor = foundation_paths["moge_tensor"]
+                cradio_tensor = foundation_paths.get("cradio_tensor")
+            else:
+                moge_map = np.memmap(foundation_paths["moge"], dtype=np.float32,
+                                     mode="r", shape=tuple(foundation_paths["moge_shape"]))
+                if model.stage1.cradio_dim > 0:
+                    cradio_map = np.memmap(foundation_paths["cradio"], dtype=np.float32,
+                                           mode="r", shape=tuple(foundation_paths["cradio_shape"]))
 
-        reader = (reader_cls(str(source), meta, model_only=True)
-                  if reader_kind == "frame_dir" and foundation_paths is not None
-                  else reader_cls(str(source), meta))
+        if not use_predecoded_model:
+            reader = (reader_cls(str(source), meta, model_only=True)
+                      if reader_kind == "frame_dir" and has_vfm_precomputed
+                      else reader_cls(str(source), meta))
         hint_reader = make_hint_reader(full_hint_video_path, meta)
-        for i, t0 in enumerate(starts):
-            t1 = min(t0 + chunk, T_all)
-            Tc = t1 - t0
-            model_chunk, display_chunk, review_chunk = reader.window(t0, t1)
-            hint_cpu = torch.zeros(1, Tc, 1, H, W, dtype=torch.bfloat16)
-            hint_quality_cpu = torch.zeros(1, Tc, dtype=torch.bfloat16)
-            hint_present = torch.zeros(1, Tc, dtype=torch.bool)
-            if hint_reader is not None:
-                hint_cpu[0] = hint_reader.window(t0, t1)
-                hint_quality_cpu.fill_(float(full_hint_quality))
-                hint_present.fill_(True)
-            for j, t_abs in enumerate(range(t0, t1)):
-                if t_abs in carry_cache:
-                    hint_cpu[0, j] = carry_cache[t_abs]
-                    hint_quality_cpu[0, j] = float(carry_hint_quality)
-                    hint_present[0, j] = True
-            if initial_hint is not None and t0 == 0:
-                hint_cpu[0, 0] = initial_hint.to(dtype=hint_cpu.dtype)
-                hint_quality_cpu[0, 0] = float(initial_hint_quality)
-                hint_present[0, 0] = True
-            if not bool(hint_present.any().item()):
-                hint_quality_cpu.fill_(-1.0)
+        stage_dtype = getattr(model, "_mps_stage_dtype", None) if device.type == "mps" else None
 
-            if on_baton_frames is not None:
-                for j, t_abs in enumerate(range(t0, t1)):
-                    stage2_frame_cache[t_abs] = model_chunk[j]
-            elif cached_model_frames is not None:
-                for j, t_abs in enumerate(range(t0, t1)):
-                    if cached_model_frames[t_abs] is None:
-                        # Clone so overlapping chunks do not keep their full tensor storage alive.
-                        cached_model_frames[t_abs] = model_chunk[j].clone()
+        # Batch independent single-frame Stage 1 calls along B on MPS to amortize
+        # Stage 1 weights (927 MB) and improve /64 GEMM efficiency with identical math.
+        s1_single_batch = 1
+        if (chunk == 1 and stride == 1 and device.type == "mps"
+                and getattr(model, "_mps_optimized", False) and has_vfm_precomputed):
+            if H * W <= 1920 * 1152:
+                s1_single_batch = 2
 
-            stage_dtype = getattr(model, "_mps_stage_dtype", None) if device.type == "mps" else None
-            rgb_c = model_chunk.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
-            hint_c = hint_cpu.to(device, non_blocking=device.type == "cuda")
-            hint_quality_c = hint_quality_cpu.to(device, non_blocking=device.type == "cuda")
-            ff = rgb_radio = rgb_moge = None
-            if foundation_paths is None:
-                rgb_found = display_chunk.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
-                rgb_radio, rgb_moge = _build_foundation_inputs(rgb_found)
-                with torch.autocast(device.type, dtype=torch.bfloat16):
-                    ff = model.foundations(
-                        rgb_cradio=rgb_radio.reshape(Tc, 3, *rgb_radio.shape[-2:]),
-                        rgb_moge=rgb_moge.reshape(Tc, 3, *rgb_moge.shape[-2:]),
-                    )
-                cradio_feat = ff["cradio"].reshape(1, Tc, -1, H // 64, W // 64)
-                moge_feat = ff["moge"].reshape(1, Tc, -1, H // 64, W // 64)
-            else:
-                moge_feat = torch.from_numpy(np.asarray(moge_map[t0:t1]).copy())
-                moge_feat = moge_feat.unsqueeze(0).to(device, non_blocking=device.type == "cuda").float()
-                cradio_feat = torch.from_numpy(np.asarray(cradio_map[t0:t1]).copy())
-                cradio_feat = cradio_feat.unsqueeze(0).to(device, non_blocking=device.type == "cuda").float()
-            rvm_feat = None
-            if rvm_map is not None:
-                rvm_feat = torch.from_numpy(np.asarray(rvm_map[t0:t1]).copy())
-                rvm_feat = rvm_feat.unsqueeze(0).to(device, non_blocking=device.type == "cuda").float()
-            need_aux = bool(carry_hint_from_aux and overlap > 0 and i + 1 < len(starts))
-            if stage_dtype == torch.float16:
-                rgb_c = rgb_c.half()
-                hint_c = hint_c.half()
-                hint_quality_c = hint_quality_c.half()
-                moge_feat = moge_feat.half()
-                cradio_feat = cradio_feat.half()
-                if rvm_feat is not None:
-                    rvm_feat = rvm_feat.half()
-                stage1_ctx = nullcontext()
-            else:
-                stage1_ctx = torch.autocast(device.type, dtype=torch.bfloat16)
-            with stage1_ctx:
-                s1 = model.stage1(
-                    rgb_c, hint_c, moge_feat, cradio_feat=cradio_feat,
-                    rvm_feat=rvm_feat, t_stride=1.0,
-                    hint_quality=hint_quality_c,
-                    compute_aux=need_aux,
-                    compute_bottleneck=False,
-                )
-            baton_gpu = s1["baton"][0].float()
-            if need_aux and s1.get("aux") is not None:
-                aux_alpha = s1["aux"][0, :, 0:1].float()
-                aux_full = F.interpolate(
-                    aux_alpha, size=(H, W), mode="bilinear",
-                    align_corners=False).clamp(0.0, 1.0)
-                aux_cpu = aux_full.to("cpu", dtype=torch.bfloat16)
-                for j, t_abs in enumerate(range(t0, t1)):
-                    carry_cache[t_abs] = aux_cpu[j].clone()
-                next_start = starts[i + 1] if i + 1 < len(starts) else T_all
-                for old_t in [k for k in carry_cache if k < next_start]:
-                    del carry_cache[old_t]
-                del aux_alpha, aux_full, aux_cpu
-            w = taper_weights(Tc, overlap, is_first=(i == 0),
-                              is_last=(i == len(starts) - 1),
-                              device="cpu", dtype=torch.float32)
-            weighted = (baton_gpu * w.to(device).view(Tc, 1, 1, 1)).to("cpu").numpy()
-            w_np = w.numpy()
-            for j, t_abs in enumerate(range(t0, t1)):
-                if t_abs not in live_acc:
-                    live_acc[t_abs] = weighted[j].copy()
-                    live_w[t_abs] = float(w_np[j])
+        if s1_single_batch > 1:
+            for b_start in range(0, len(starts), s1_single_batch):
+                b_end = min(b_start + s1_single_batch, len(starts))
+                t0 = starts[b_start]
+                t1 = starts[b_end - 1] + 1
+                B_cur = b_end - b_start
+                if use_predecoded_model:
+                    model_chunk = torch.stack([cached_model_frames[t] for t in range(t0, t1)], dim=0)
+                    display_chunk = review_chunk = None
                 else:
-                    live_acc[t_abs] += weighted[j]
-                    live_w[t_abs] += float(w_np[j])
-            next_start = starts[i + 1] if i + 1 < len(starts) else T_all
-            del s1, baton_gpu, weighted, ff, cradio_feat, moge_feat, rvm_feat
-            del rgb_c, hint_c, hint_quality_c, hint_cpu, hint_quality_cpu
-            del model_chunk, display_chunk, review_chunk
-            flush_before(next_start)
-            if device.type == "mps":
-                # Release unused Metal buffers between overlapping windows.
-                empty_cache(device)
-            print(f"      window {i + 1}/{len(starts)} [{t0}:{t1}]", flush=True)
-        synchronize(device)
-        flush_before(T_all + 1)
-        if baton_fp16 is not None:
-            baton_fp16.flush()
+                    model_chunk, display_chunk, review_chunk = reader.window(t0, t1)
+                    if cached_model_frames is not None:
+                        for j, t_abs in enumerate(range(t0, t1)):
+                            if cached_model_frames[t_abs] is None:
+                                cached_model_frames[t_abs] = model_chunk[j].clone()
+                if on_baton_frames is not None:
+                    for j, t_abs in enumerate(range(t0, t1)):
+                        stage2_frame_cache[t_abs] = model_chunk[j]
+
+                hint_cpu = torch.zeros(B_cur, 1, 1, H, W, dtype=torch.bfloat16)
+                hint_quality_cpu = torch.full((B_cur, 1), -1.0, dtype=torch.bfloat16)
+                if hint_reader is not None:
+                    hint_cpu[:, 0] = hint_reader.window(t0, t1)
+                    hint_quality_cpu.fill_(float(full_hint_quality))
+                if initial_hint is not None and t0 == 0:
+                    hint_cpu[0, 0] = initial_hint.to(dtype=hint_cpu.dtype)
+                    hint_quality_cpu[0, 0] = float(initial_hint_quality)
+
+                rgb_c = model_chunk.unsqueeze(1).to(device)
+                hint_c = hint_cpu.to(device)
+                hint_quality_c = hint_quality_cpu.to(device)
+                if moge_tensor is not None:
+                    moge_feat = moge_tensor[t0:t1].unsqueeze(1).to(device)
+                    cradio_feat = (
+                        cradio_tensor[t0:t1].unsqueeze(1).to(device)
+                        if cradio_tensor is not None else None
+                    )
+                else:
+                    moge_feat = torch.from_numpy(np.asarray(moge_map[t0:t1]).copy()).unsqueeze(1).to(device).float()
+                    cradio_feat = (
+                        torch.from_numpy(np.asarray(cradio_map[t0:t1]).copy()).unsqueeze(1).to(device).float()
+                        if cradio_map is not None else None
+                    )
+                rvm_feat = None
+                if rvm_tensor is not None:
+                    rvm_feat = rvm_tensor[t0:t1].unsqueeze(1).to(device)
+                elif rvm_map is not None:
+                    rvm_feat = torch.from_numpy(np.asarray(rvm_map[t0:t1]).copy()).unsqueeze(1).to(device).float()
+
+                if stage_dtype == torch.float16:
+                    rgb_c = rgb_c.half()
+                    hint_c = hint_c.half()
+                    hint_quality_c = hint_quality_c.half()
+                    moge_feat = moge_feat.half()
+                    if cradio_feat is not None:
+                        cradio_feat = cradio_feat.half()
+                    if rvm_feat is not None:
+                        rvm_feat = rvm_feat.half()
+                    stage1_ctx = nullcontext()
+                else:
+                    moge_feat = moge_feat.float()
+                    if cradio_feat is not None:
+                        cradio_feat = cradio_feat.float()
+                    if rvm_feat is not None:
+                        rvm_feat = rvm_feat.float()
+                    stage1_ctx = torch.autocast(device.type, dtype=torch.bfloat16)
+
+                with stage1_ctx:
+                    s1 = model.stage1(
+                        rgb_c, hint_c, moge_feat, cradio_feat=cradio_feat,
+                        rvm_feat=rvm_feat, t_stride=1.0,
+                        hint_quality=hint_quality_c,
+                        compute_aux=False,
+                        compute_bottleneck=False,
+                    )
+                baton_batch = s1["baton"][:, 0].to(device="cpu", dtype=torch.float16).numpy()
+                ready = []
+                for j in range(B_cur):
+                    t_abs = t0 + j
+                    frame = baton_batch[j]
+                    if cached_batons is not None:
+                        cached_batons[t_abs] = frame
+                    elif on_baton_frames is None:
+                        baton_fp16[t_abs] = frame
+                    else:
+                        ready.append((t_abs, frame, stage2_frame_cache.pop(t_abs)))
+                if ready:
+                    on_baton_frames(ready)
+                del s1, baton_batch, cradio_feat, moge_feat, rvm_feat
+                del rgb_c, hint_c, hint_quality_c, hint_cpu, hint_quality_cpu
+                del model_chunk, display_chunk, review_chunk
+                if H * W > 1280 * 768:
+                    empty_cache(device)
+                for i_win in range(b_start, b_end):
+                    tw = starts[i_win]
+                    print(f"      window {i_win + 1}/{len(starts)} [{tw}:{tw + 1}]", flush=True)
+            synchronize(device)
+            if baton_fp16 is not None:
+                baton_fp16.flush()
+        else:
+            for i, t0 in enumerate(starts):
+                t1 = min(t0 + chunk, T_all)
+                Tc = t1 - t0
+                if use_predecoded_model:
+                    model_chunk = torch.stack([cached_model_frames[t] for t in range(t0, t1)], dim=0)
+                    display_chunk = review_chunk = None
+                else:
+                    model_chunk, display_chunk, review_chunk = reader.window(t0, t1)
+                hint_cpu = torch.zeros(1, Tc, 1, H, W, dtype=torch.bfloat16)
+                hint_quality_cpu = torch.zeros(1, Tc, dtype=torch.bfloat16)
+                hint_present = torch.zeros(1, Tc, dtype=torch.bool)
+                if hint_reader is not None:
+                    hint_cpu[0] = hint_reader.window(t0, t1)
+                    hint_quality_cpu.fill_(float(full_hint_quality))
+                    hint_present.fill_(True)
+                for j, t_abs in enumerate(range(t0, t1)):
+                    if t_abs in carry_cache:
+                        hint_cpu[0, j] = carry_cache[t_abs]
+                        hint_quality_cpu[0, j] = float(carry_hint_quality)
+                        hint_present[0, j] = True
+                if initial_hint is not None and t0 == 0:
+                    hint_cpu[0, 0] = initial_hint.to(dtype=hint_cpu.dtype)
+                    hint_quality_cpu[0, 0] = float(initial_hint_quality)
+                    hint_present[0, 0] = True
+                if not bool(hint_present.any().item()):
+                    hint_quality_cpu.fill_(-1.0)
+
+                if on_baton_frames is not None:
+                    for j, t_abs in enumerate(range(t0, t1)):
+                        stage2_frame_cache[t_abs] = model_chunk[j]
+                elif cached_model_frames is not None and not use_predecoded_model:
+                    for j, t_abs in enumerate(range(t0, t1)):
+                        if cached_model_frames[t_abs] is None:
+                            # Clone so overlapping chunks do not keep their full tensor storage alive.
+                            cached_model_frames[t_abs] = model_chunk[j].clone()
+
+                rgb_c = model_chunk.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
+                hint_c = hint_cpu.to(device, non_blocking=device.type == "cuda")
+                hint_quality_c = hint_quality_cpu.to(device, non_blocking=device.type == "cuda")
+                ff = rgb_radio = rgb_moge = None
+                if not has_vfm_precomputed:
+                    rgb_found = display_chunk.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
+                    rgb_radio, rgb_moge = _build_foundation_inputs(rgb_found)
+                    with torch.autocast(device.type, dtype=torch.bfloat16):
+                        ff = model.foundations(
+                            rgb_cradio=rgb_radio.reshape(Tc, 3, *rgb_radio.shape[-2:]),
+                            rgb_moge=rgb_moge.reshape(Tc, 3, *rgb_moge.shape[-2:]),
+                        )
+                    cradio_feat = ff["cradio"].reshape(1, Tc, -1, H // 64, W // 64)
+                    moge_feat = ff["moge"].reshape(1, Tc, -1, H // 64, W // 64)
+                elif moge_tensor is not None:
+                    moge_feat = moge_tensor[t0:t1].unsqueeze(0).to(device, non_blocking=device.type == "cuda")
+                    cradio_feat = (
+                        cradio_tensor[t0:t1].unsqueeze(0).to(device, non_blocking=device.type == "cuda")
+                        if cradio_tensor is not None else None
+                    )
+                else:
+                    moge_feat = torch.from_numpy(np.asarray(moge_map[t0:t1]).copy())
+                    moge_feat = moge_feat.unsqueeze(0).to(device, non_blocking=device.type == "cuda").float()
+                    cradio_feat = torch.from_numpy(np.asarray(cradio_map[t0:t1]).copy())
+                    cradio_feat = cradio_feat.unsqueeze(0).to(device, non_blocking=device.type == "cuda").float()
+                rvm_feat = None
+                if rvm_tensor is not None:
+                    rvm_feat = rvm_tensor[t0:t1].unsqueeze(0).to(device, non_blocking=device.type == "cuda")
+                elif rvm_map is not None:
+                    rvm_feat = torch.from_numpy(np.asarray(rvm_map[t0:t1]).copy())
+                    rvm_feat = rvm_feat.unsqueeze(0).to(device, non_blocking=device.type == "cuda").float()
+                need_aux = bool(carry_hint_from_aux and overlap > 0 and i + 1 < len(starts))
+                if stage_dtype == torch.float16:
+                    rgb_c = rgb_c.half()
+                    hint_c = hint_c.half()
+                    hint_quality_c = hint_quality_c.half()
+                    moge_feat = moge_feat.half()
+                    if cradio_feat is not None:
+                        cradio_feat = cradio_feat.half()
+                    if rvm_feat is not None:
+                        rvm_feat = rvm_feat.half()
+                    stage1_ctx = nullcontext()
+                else:
+                    moge_feat = moge_feat.float()
+                    if cradio_feat is not None:
+                        cradio_feat = cradio_feat.float()
+                    if rvm_feat is not None:
+                        rvm_feat = rvm_feat.float()
+                    stage1_ctx = torch.autocast(device.type, dtype=torch.bfloat16)
+                with stage1_ctx:
+                    s1 = model.stage1(
+                        rgb_c, hint_c, moge_feat, cradio_feat=cradio_feat,
+                        rvm_feat=rvm_feat, t_stride=1.0,
+                        hint_quality=hint_quality_c,
+                        compute_aux=need_aux,
+                        compute_bottleneck=False,
+                    )
+                baton_gpu = s1["baton"][0].float()
+                if need_aux and s1.get("aux") is not None:
+                    aux_alpha = s1["aux"][0, :, 0:1].float()
+                    aux_full = F.interpolate(
+                        aux_alpha, size=(H, W), mode="bilinear",
+                        align_corners=False).clamp(0.0, 1.0)
+                    aux_cpu = aux_full.to("cpu", dtype=torch.bfloat16)
+                    for j, t_abs in enumerate(range(t0, t1)):
+                        carry_cache[t_abs] = aux_cpu[j].clone()
+                    next_start = starts[i + 1] if i + 1 < len(starts) else T_all
+                    for old_t in [k for k in carry_cache if k < next_start]:
+                        del carry_cache[old_t]
+                    del aux_alpha, aux_full, aux_cpu
+                w = taper_weights(Tc, overlap, is_first=(i == 0),
+                                  is_last=(i == len(starts) - 1),
+                                  device="cpu", dtype=torch.float32)
+                weighted = (baton_gpu * w.to(device).view(Tc, 1, 1, 1)).to("cpu").numpy()
+                w_np = w.numpy()
+                for j, t_abs in enumerate(range(t0, t1)):
+                    if t_abs not in live_acc:
+                        live_acc[t_abs] = weighted[j].copy()
+                        live_w[t_abs] = float(w_np[j])
+                    else:
+                        live_acc[t_abs] += weighted[j]
+                        live_w[t_abs] += float(w_np[j])
+                next_start = starts[i + 1] if i + 1 < len(starts) else T_all
+                del s1, baton_gpu, weighted, ff, cradio_feat, moge_feat, rvm_feat
+                del rgb_c, hint_c, hint_quality_c, hint_cpu, hint_quality_cpu
+                del model_chunk, display_chunk, review_chunk
+                flush_before(next_start)
+                if device.type == "mps" and (overlap > 0 or H * W > 1280 * 768):
+                    # Release unused Metal buffers between large or overlapping windows.
+                    empty_cache(device)
+                print(f"      window {i + 1}/{len(starts)} [{t0}:{t1}]", flush=True)
+            synchronize(device)
+            flush_before(T_all + 1)
+            if baton_fp16 is not None:
+                baton_fp16.flush()
     finally:
         if reader is not None:
             reader.close()
@@ -1293,6 +1607,11 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             Path(str(foundation_prefix) + "_moge.f32"),
         ):
             safe_remove(p)
+        mps_opt = device.type == "mps" and bool(getattr(model, "_mps_optimized", False))
+        cached_model_frames = None
+        if cfg.low_vram and mps_opt and T_all * 3 * H * W * 2 <= 256 * 1024 * 1024:
+            cached_model_frames = [None] * T_all
+
         rvm_dim = None
         rvm_feat_path = None
         if model.foundations.rvm is not None:
@@ -1301,16 +1620,33 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
         foundation_paths = None
         if cfg.low_vram or rvm_feat_path is not None:
             foundation_chunk = max(1, int(cfg.low_vram_foundation_chunk))
-            if device.type == "mps" and getattr(model, "_mps_optimized", False):
+            rvm_chunk = max(1, min(int(cfg.hann_chunk), 8))
+            if mps_opt:
                 if H * W <= 1280 * 768:
                     foundation_chunk = max(foundation_chunk, 4)
+                    rvm_chunk = max(rvm_chunk, min(T_all, 16))
                 elif H * W <= 1920 * 1152:
                     foundation_chunk = max(foundation_chunk, 2)
+                    rvm_chunk = max(rvm_chunk, min(T_all, 8))
+                else:
+                    rvm_chunk = max(rvm_chunk, min(T_all, 4))
+            vfm_c = (
+                int(model.foundations.cradio_dim)
+                + int(model.foundations.moge_dim)
+                + int(rvm_dim or 0)
+            )
+            in_mem_vfm = (
+                mps_opt
+                and getattr(model, "_mps_stage_dtype", None) == torch.float16
+                and T_all * vfm_c * (H // 64) * (W // 64) * 2 <= 128 * 1024 * 1024
+            )
             foundation_paths = precompute_features(
                 model, input_path, meta, reader_kind=reader_kind, rvm_path=rvm_feat_path,
-                rvm_chunk=max(1, min(int(cfg.hann_chunk), 8)),
+                rvm_chunk=rvm_chunk,
                 foundation_prefix=foundation_prefix if cfg.low_vram else None,
-                foundation_chunk=foundation_chunk)
+                foundation_chunk=foundation_chunk,
+                cached_model_frames=cached_model_frames if cfg.low_vram else None,
+                in_memory=in_mem_vfm)
         if cfg.low_vram:
             _clear_foundation_caches(model.foundations)
             if release_stages:
@@ -1360,11 +1696,10 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                     writers[name].write_many(frames)
                 del logits, baton_t, rgb_t, baton_np, rendered
 
-        cached_model_frames = None
-        if (cfg.low_vram and device.type == "mps"
-                and getattr(model, "_mps_optimized", False)
-                and T_all * 3 * H * W * 2 <= 256 * 1024 * 1024):
-            cached_model_frames = [None] * T_all
+        cached_batons = None
+        if (cfg.low_vram and mps_opt
+                and T_all * model.stage1.d_16 * (H // 16) * (W // 16) * 2 <= 256 * 1024 * 1024):
+            cached_batons = [None] * T_all
 
         hann_stage1_stream(
             model, input_path, meta, reader_cls=reader_cls,
@@ -1378,14 +1713,18 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             carry_hint_quality=cfg.carry_hint_quality,
             on_baton_frames=None if cfg.low_vram else write_prediction_batches,
             cached_model_frames=cached_model_frames,
+            cached_batons=cached_batons,
             rvm_dim=rvm_dim)
+        foundation_paths = None
 
         if cfg.low_vram:
             d_16 = model.stage1.d_16
             _phase2_setup(model, release_stages=release_stages)
-            baton = np.memmap(
-                baton_path, dtype=np.float16, mode="r",
-                shape=(T_all, d_16, H // 16, W // 16))
+            baton = None
+            if cached_batons is None:
+                baton = np.memmap(
+                    baton_path, dtype=np.float16, mode="r",
+                    shape=(T_all, d_16, H // 16, W // 16))
             use_cached = cached_model_frames is not None and all(f is not None for f in cached_model_frames)
             reader = None
             if not use_cached:
@@ -1396,26 +1735,35 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                     t1 = min(T_all, t0 + stage2_batch)
                     if use_cached:
                         items = [
-                            (t, np.asarray(baton[t]).copy(), cached_model_frames[t])
+                            (t,
+                             cached_batons[t] if cached_batons is not None else np.asarray(baton[t]).copy(),
+                             cached_model_frames[t])
                             for t in range(t0, t1)
                         ]
                         write_prediction_batches(items)
                         for t in range(t0, t1):
                             cached_model_frames[t] = None
+                            if cached_batons is not None:
+                                cached_batons[t] = None
                         del items
                     else:
                         model_chunk, _display_chunk, _review_chunk = reader.window(t0, t1)
                         items = [
-                            (t, np.asarray(baton[t]).copy(), model_chunk[t - t0])
+                            (t,
+                             cached_batons[t] if cached_batons is not None else np.asarray(baton[t]).copy(),
+                             model_chunk[t - t0])
                             for t in range(t0, t1)
                         ]
                         write_prediction_batches(items)
+                        if cached_batons is not None:
+                            for t in range(t0, t1):
+                                cached_batons[t] = None
                         del model_chunk, _display_chunk, _review_chunk, items
             finally:
                 if reader is not None:
                     reader.close()
                 _close_memmap(baton)
-                del baton, cached_model_frames
+                del baton, cached_model_frames, cached_batons
     finally:
         try:
             writer_cleanup.close()

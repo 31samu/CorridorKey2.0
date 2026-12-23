@@ -19,7 +19,7 @@ The [Blender extension](https://github.com/31samu/CorridorKey2.0_Blender-Node) a
 | --- | --- |
 | `--mps_fast_load` | Reuse checkpoint tensors, freeze the model and remove unused MoGe prediction heads. |
 | `--mps_bf16` | Load stages directly from the checkpoint, load only the MoGe encoder when compatible and convert linear and convolution parameters to BF16 on CPU before transfer to Metal. Compare the output on your footage before relying on reduced precision. |
-| `--mps_fp16` | Load stages directly from the checkpoint and run Stage 1 and Stage 2 in pure FP16 without autocast overhead, keeping frozen foundations on the BF16-weight path and RoPE periods in FP32. Includes fast loading and fast reconstruction. |
+| `--mps_fp16` | Load stages directly from the checkpoint and run frozen foundations, Stage 1, and Stage 2 in pure FP16 without autocast overhead, keeping foundation stats and RoPE periods in FP32. Includes fast loading and fast reconstruction. |
 | `--mps_fast_reconstruction` | Includes BF16 inference unless `--mps_fp16` is also passed. Projects Stage 2 features into overlapping patches and combines them in FP32. Rounding can change individual pixels. |
 
 For example, after setup, use a folder of scene-linear EXRs at 25 fps:

@@ -299,10 +299,39 @@ def _project_patches(tokens: torch.Tensor, conv: nn.ConvTranspose2d,
     """Apply the overlapping Stage 2 output head to NHWC tokens, one frame at a time."""
     batch, rows, cols, _ = tokens.shape
     height, width = rows * 16, cols * 16
+    out_dtype = torch.float16 if tokens.dtype == torch.float16 else torch.bfloat16
+    if (out_dtype == torch.float16 and tokens.device.type == "mps"
+            and conv.weight.dtype == torch.float16 and not torch.is_grad_enabled()):
+        from .mps_kernels import depatch_overlap_add_fp16
+        # FP16 patch buffers are half the size of FP32, so 8,640 tokens (~70 MiB)
+        # covers 720p and 1080p in a single pass with zero canvas allocation.
+        band_rows = max(1, max(max_tokens, 8640) // cols)
+        weight_h = conv.weight.flatten(1)
+        bias_h = conv.bias.half()
+        result = tokens.new_empty((batch, 4, height, width), dtype=torch.float16)
+        ok = True
+        for index, frame in enumerate(tokens):
+            for r0 in range(0, rows, band_rows):
+                r1 = min(r0 + band_rows, rows)
+                b_lo = max(0, r0 - 1)
+                b_hi = min(rows, r1 + 1)
+                patches = frame[b_lo:b_hi] @ weight_h
+                y0 = r0 * 16
+                y_cnt = (r1 - r0) * 16
+                if not depatch_overlap_add_fp16(
+                    patches, bias_h, result[index],
+                    b_lo, b_hi - b_lo, y0, y_cnt, rows, cols,
+                ):
+                    ok = False
+                    break
+                del patches
+            if not ok:
+                break
+        if ok:
+            return result
     # Each token writes four 16x16 quadrants. Limit the FP32 projection to
     # about 64 MiB per band, independently of frame height and batch size.
     band_rows = max(1, max_tokens // cols)
-    out_dtype = torch.float16 if tokens.dtype == torch.float16 else torch.bfloat16
     weight = conv.weight.flatten(1).float()
     bias = conv.bias.to(out_dtype)[:, None, None]
     result = tokens.new_empty((batch, 4, height, width), dtype=out_dtype)

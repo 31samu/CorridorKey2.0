@@ -416,16 +416,17 @@ class SequentialVideoWindowReader:
 
 
 def _prefetch_frames(meta, *, need_model, model_only=False):
-    """Keep two ordered reads in flight, independent of clip length."""
+    """Keep ordered reads in flight, independent of clip length."""
     paths = iter(meta["frame_paths"])
     options = {"need_model": need_model}
     if model_only:
         options["need_display"] = False
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    workers = min(4, os.cpu_count() or 2)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         pending = deque()
         for path in paths:
             pending.append(pool.submit(preprocess_frame_dir_path, path, meta, **options))
-            if len(pending) == 2:
+            if len(pending) == workers:
                 yield pending.popleft().result()
         while pending:
             yield pending.popleft().result()

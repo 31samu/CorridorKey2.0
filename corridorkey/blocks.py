@@ -982,6 +982,26 @@ def _mps_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor
     return F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
 
 
+def _apply_qk_norm_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_norm: nn.Module | None,
+    k_norm: nn.Module | None,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if q_norm is not None and k_norm is not None:
+        if q.device.type == "mps" and not torch.is_grad_enabled():
+            from .mps_kernels import rms_norm_rope
+            qf = rms_norm_rope(q, q_norm.weight, q_norm.eps, cos, sin)
+            kf = rms_norm_rope(k, k_norm.weight, k_norm.eps, cos, sin)
+            if qf is not None and kf is not None:
+                return qf, kf
+        q = q_norm(q)
+        k = k_norm(k)
+    return apply_rotary(q, cos, sin), apply_rotary(k, cos, sin)
+
+
 def _resolve_mps_attn_batch(requested: int, total: int, elems_per_item: int,
                             max_elems: int) -> int:
     if requested <= 0 or max_elems <= 0 or elems_per_item <= 0:
@@ -1153,15 +1173,23 @@ class HeadwiseAttentionGate(nn.Module):
         gate = gate.transpose(-1, -2).unsqueeze(-1).to(dtype=attn.dtype)
         return attn * gate
 
-    def forward_flat(self, query_tokens: torch.Tensor, attn: torch.Tensor) -> torch.Tensor:
+    def forward_flat(self, query_tokens: torch.Tensor, attn: torch.Tensor,
+                     *, precomputed_logits: torch.Tensor | None = None) -> torch.Tensor:
         """Apply headwise gate and transpose (B, heads, N, D) -> (B, N, heads*D)."""
-        if attn.device.type == "mps" and attn.dim() == 4 and query_tokens.dim() == 3:
-            from .mps_kernels import apply_gate_transpose
-            logits = self.proj(query_tokens)
-            fast = apply_gate_transpose(attn, logits)
-            if fast is not None:
-                return fast
-        gated = self.forward(query_tokens, attn)
+        if attn.device.type == "mps" and attn.dim() == 4:
+            logits = precomputed_logits if precomputed_logits is not None else (
+                self.proj(query_tokens) if query_tokens.dim() == 3 else None
+            )
+            if logits is not None and logits.dim() == 3:
+                from .mps_kernels import apply_gate_transpose
+                fast = apply_gate_transpose(attn, logits)
+                if fast is not None:
+                    return fast
+        if precomputed_logits is not None:
+            gate = torch.sigmoid(precomputed_logits).transpose(-1, -2).unsqueeze(-1).to(dtype=attn.dtype)
+            gated = attn * gate
+        else:
+            gated = self.forward(query_tokens, attn)
         return gated.transpose(-2, -3).reshape(*attn.shape[:-3], attn.shape[-2], -1)
 
     def grid(self, query_grid: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -1307,6 +1335,7 @@ class SwinAttention2D(nn.Module):
             and not torch.is_grad_enabled() and x.dtype in (torch.float16, torch.bfloat16)
         )
 
+        gate_logits = None
         if self.qkv_dw is not None:
             y = self.qkv.qkv(x_orig)
             y = self.qkv_dw(y)
@@ -1315,7 +1344,9 @@ class SwinAttention2D(nn.Module):
             if mps_fast:
                 from .mps_kernels import pad_roll_window_partition_2d, window_partition_split_qkv_2d
                 fast_qkv = window_partition_split_qkv_2d(y, w, self.num_heads, self.head_dim)
-                fast_gate = pad_roll_window_partition_2d(x_orig, w, 0, 0)
+                # Partition only the tiny (B, H, W, num_heads) gate logits instead of full C channels.
+                gate_map = self.attn_gate.proj(x_orig)
+                fast_gate = pad_roll_window_partition_2d(gate_map, w, 0, 0)
             if fast_qkv is not None:
                 q, k, v = fast_qkv
             else:
@@ -1327,7 +1358,8 @@ class SwinAttention2D(nn.Module):
                               .contiguous())
                 q, k, v = qkv.unbind(dim=0)
             if fast_gate is not None:
-                gate_tokens = fast_gate[0]
+                gate_logits = fast_gate[0]
+                gate_tokens = None
             else:
                 gate_src = x_orig
                 if has_pad:
@@ -1354,12 +1386,13 @@ class SwinAttention2D(nn.Module):
             q, k, v = self.qkv(tokens)
             gate_tokens = tokens
         # q, k, v: (nW_total, num_heads, N, head_dim)
-        if self.qk_norm:
-            q = self.q_norm(q)
-            k = self.k_norm(k)
         cos, sin = self.rope.get_cos_sin(w, w, device=x.device)
-        q = apply_rotary(q, cos, sin)
-        k = apply_rotary(k, cos, sin)
+        q, k = _apply_qk_norm_rope(
+            q, k,
+            self.q_norm if self.qk_norm else None,
+            self.k_norm if self.qk_norm else None,
+            cos, sin,
+        )
 
         if (has_pad and region_groups is None and attn_mask is None
                 and region_ids is None and mps_fast):
@@ -1426,7 +1459,7 @@ class SwinAttention2D(nn.Module):
         else:
             attn = _mps_sdpa(q, k, v)
 
-        attn = self.attn_gate.forward_flat(gate_tokens, attn)
+        attn = self.attn_gate.forward_flat(gate_tokens, attn, precomputed_logits=gate_logits)
         attn = self.proj(attn)
 
         osh, osw = out_shift if out_shift is not None else (sh, sw)
@@ -1660,6 +1693,10 @@ class SwinAttention3D(nn.Module):
         t_stride: float = 1.0,
         region_groups: tuple[int, tuple[int, ...], tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]] | None = None,
         region_ids: torch.Tensor | None = None,
+        *,
+        shift: Tuple[int, int] = (0, 0),
+        out_shift: Tuple[int, int] | None = None,
+        out_hw: Tuple[int, int] | None = None,
     ) -> torch.Tensor:
         """x: (B, T, H, W, C). Returns (B, T, H, W, C).
 
@@ -1671,22 +1708,106 @@ class SwinAttention3D(nn.Module):
         T_w = T
         H_w = self.window_H
         W_w = self.window_W
+        sh, sw = int(shift[0]), int(shift[1])
         pad_h = (-H) % H_w
         pad_w = (-W) % W_w
         has_pad = pad_h != 0 or pad_w != 0
-        x_orig = x
-        if has_pad and self.qkv_dw is None:
-            x = _pad_swin3d(x, pad_h, pad_w)
         Hp, Wp = H + pad_h, W + pad_w
-
         N = T_w * H_w * W_w
         nH_w, nW_w = Hp // H_w, Wp // W_w
         nW_total = B * nH_w * nW_w
+
+        # Fast fused 2D Metal path for single-frame T==1 inference on MPS.
+        mps_fast_2d = (
+            T == 1 and H_w == W_w and x.device.type == "mps"
+            and not self.training and not torch.is_grad_enabled()
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and region_ids is None
+        )
+        if mps_fast_2d:
+            from .mps_kernels import (
+                pad_roll_window_partition_2d,
+                window_partition_split_qkv_2d,
+                window_unpartition_roll_crop_2d,
+            )
+            x2d = x[:, 0]
+            w = H_w
+            gate_logits = None
+            gate_tokens = None
+            if self.qkv_dw is not None:
+                y = self.qkv.qkv(x2d)
+                y = self.qkv_dw(y)
+                fast_qkv = window_partition_split_qkv_2d(y, w, self.num_heads, self.head_dim)
+                fast_gate = pad_roll_window_partition_2d(self.attn_gate.proj(x2d), w, 0, 0)
+                if fast_qkv is not None and fast_gate is not None:
+                    q, k, v = fast_qkv
+                    gate_logits = fast_gate[0]
+                else:
+                    mps_fast_2d = False
+            else:
+                res = pad_roll_window_partition_2d(x2d, w, sh, sw)
+                if res is not None:
+                    tokens = res[0]
+                    q, k, v = self.qkv(tokens)
+                    gate_tokens = tokens
+                else:
+                    mps_fast_2d = False
+        if mps_fast_2d:
+            cos, sin = self.rope.get_cos_sin(1, w, w, device=x.device, t_stride=t_stride)
+            q, k = _apply_qk_norm_rope(
+                q, k,
+                self.q_norm if self.qk_norm else None,
+                self.k_norm if self.qk_norm else None,
+                cos, sin,
+            )
+            if has_pad and region_groups is None:
+                region_groups = _padded_region_groups_2d_cached(H, W, Hp, Wp, w)
+            window_batch = int(getattr(self, 'inference_window_batch', 0) or 0)
+            if window_batch > 0:
+                max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
+                if max_elems > 0:
+                    from .mps_attention import available as native_available
+                    if native_available():
+                        window_batch = 0
+                if window_batch > 0:
+                    window_batch = _resolve_mps_attn_batch(
+                        window_batch, nW_total, self.num_heads * N * N, max_elems)
+            if window_batch > 0 and nW_total > window_batch:
+                attn = _window_attention_batched(
+                    q, k, v, window_batch=window_batch, region_groups=region_groups)
+            elif region_groups is not None:
+                attn = _sdpa_with_region_groups(q, k, v, *region_groups)
+            else:
+                attn = _mps_sdpa(q, k, v)
+            attn = self.attn_gate.forward_flat(gate_tokens, attn, precomputed_logits=gate_logits)
+            attn = self.proj(attn)
+            osh, osw = out_shift if out_shift is not None else (sh, sw)
+            H_out, W_out = out_hw if out_hw is not None else (H, W)
+            fast_out = window_unpartition_roll_crop_2d(attn, w, H_out, W_out, Hp, Wp, B, osh, osw)
+            if fast_out is not None:
+                return fast_out.unsqueeze(1)
+            out_w = attn.reshape(nW_total, w, w, C)
+            out = window_unpartition_2d(out_w, w, (Hp, Wp), B)
+            if osh or osw:
+                out = _cyclic_shift_2d(out, (osh, osw))
+            if H_out != Hp or W_out != Wp:
+                out = out[:, :H_out, :W_out, :].contiguous()
+            return out.unsqueeze(1)
+
+        x_orig = x
+        if has_pad and self.qkv_dw is None:
+            x = _pad_swin3d(x, pad_h, pad_w)
+
         window_batch = int(getattr(self, 'inference_window_batch', 0) or 0)
         if window_batch > 0 and not self.training and x.device.type == 'mps':
             max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
-            window_batch = _resolve_mps_attn_batch(
-                window_batch, nW_total, self.num_heads * N * N, max_elems)
+            if max_elems > 0:
+                from .mps_attention import available as native_available
+                if native_available():
+                    window_batch = 0
+            if window_batch > 0:
+                window_batch = _resolve_mps_attn_batch(
+                    window_batch, nW_total, self.num_heads * N * N, max_elems)
         if window_batch <= 0 and not self.training:
             elems_per_window = N * C
             max_windows = max(1, 200_000_000 // max(1, elems_per_window))
@@ -1753,11 +1874,12 @@ class SwinAttention3D(nn.Module):
         def _attend_windows(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
                             gate_tokens: torch.Tensor,
                             start: int, end: int) -> torch.Tensor:
-            if self.qk_norm:
-                q = self.q_norm(q)
-                k = self.k_norm(k)
-            q = apply_rotary(q, cos, sin)
-            k = apply_rotary(k, cos, sin)
+            q, k = _apply_qk_norm_rope(
+                q, k,
+                self.q_norm if self.qk_norm else None,
+                self.k_norm if self.qk_norm else None,
+                cos, sin,
+            )
             if region_groups is not None:
                 groups = _slice_region_groups(start, end)
                 attn = _sdpa_with_region_groups(q, k, v, *groups)
@@ -1847,11 +1969,12 @@ class SwinAttention3D(nn.Module):
                 q, k, v = qkv.unbind(dim=0)
             else:
                 q, k, v = self.qkv(tokens[start:end])
-            if self.qk_norm:
-                q = self.q_norm(q)
-                k = self.k_norm(k)
-            q = apply_rotary(q, cos, sin)
-            k = apply_rotary(k, cos, sin)
+            q, k = _apply_qk_norm_rope(
+                q, k,
+                self.q_norm if self.qk_norm else None,
+                self.k_norm if self.qk_norm else None,
+                cos, sin,
+            )
             if region_groups is not None:
                 groups = _slice_region_groups(start, end)
                 attn = _sdpa_with_region_groups(q, k, v, *groups)
@@ -2218,6 +2341,61 @@ class CSwinAttention2D(nn.Module):
         B, H, W, C = x.shape
         h_heads, w_heads, D = self.h_heads, self.w_heads, self.head_dim
 
+        mps_fast = (
+            x.device.type == "mps" and not self.training
+            and not torch.is_grad_enabled() and x.dtype in (torch.float16, torch.bfloat16)
+        )
+        fast_split = None
+        if mps_fast:
+            from .mps_kernels import cswin_split_qkv_2d, cswin_unstrip_gate_2d
+            qkv_raw = self.qkv.qkv(x)
+            if self.qkv_dw is not None:
+                qkv_raw = self.qkv_dw(qkv_raw)
+            fast_split = cswin_split_qkv_2d(qkv_raw, self.num_heads, h_heads, D)
+
+        if fast_split is not None:
+            q_h, k_h, v_h, q_w, k_w, v_w = fast_split
+            cos_h, sin_h = self.rope.get_cos_sin(H, 1, device=x.device)
+            cos_w, sin_w = self.rope.get_cos_sin(1, W, device=x.device)
+            q_h, k_h = _apply_qk_norm_rope(
+                q_h, k_h,
+                self.q_norm if self.qk_norm else None,
+                self.k_norm if self.qk_norm else None,
+                cos_h, sin_h,
+            )
+            q_w, k_w = _apply_qk_norm_rope(
+                q_w, k_w,
+                self.q_norm if self.qk_norm else None,
+                self.k_norm if self.qk_norm else None,
+                cos_w, sin_w,
+            )
+            strip_batch = int(getattr(self, 'inference_strip_batch', 0) or 0)
+            if strip_batch > 0:
+                max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
+                if max_elems > 0:
+                    from .mps_attention import available as native_available
+                    if native_available():
+                        strip_batch = 0
+                if strip_batch > 0:
+                    strip_elems = max(h_heads * H * H, w_heads * W * W)
+                    strip_batch = _resolve_mps_attn_batch(
+                        strip_batch, max(B * H, B * W), strip_elems, max_elems)
+            if strip_batch > 0:
+                attn_h = _window_attention_batched(q_h, k_h, v_h, window_batch=strip_batch)
+                attn_w = _window_attention_batched(q_w, k_w, v_w, window_batch=strip_batch)
+            else:
+                attn_h = _mps_sdpa(q_h, k_h, v_h)
+                attn_w = _mps_sdpa(q_w, k_w, v_w)
+            gate_logits = self.attn_gate.proj(x)
+            fused_out = cswin_unstrip_gate_2d(
+                attn_h, attn_w, gate_logits, B, H, W, self.num_heads, h_heads, D)
+            if fused_out is not None:
+                return self.proj(fused_out)
+            attn_h = attn_h.reshape(B, W, h_heads, H, D).permute(0, 3, 1, 2, 4).contiguous()
+            attn_w = attn_w.reshape(B, H, w_heads, W, D).permute(0, 1, 3, 2, 4).contiguous()
+            attn = torch.cat([attn_h, attn_w], dim=-2) * torch.sigmoid(gate_logits).to(attn_h.dtype).unsqueeze(-1)
+            return self.proj(attn.reshape(B, H, W, C))
+
         # QKV is pointwise unless qkv_dw is enabled; the optional DW filter
         # runs on the full spatial map before strip reshape.
         if self.qkv_dw is not None:
@@ -2340,6 +2518,41 @@ class CSwinAttention3D(nn.Module):
         """x: (B, T, H, W, C). Returns (B, T, H, W, C)."""
         B, T, H, W, C = x.shape
         h_heads, w_heads, D = self.h_heads, self.w_heads, self.head_dim
+
+        # Fast fused 2D Metal path when T==1 on MPS.
+        if (T == 1 and x.device.type == "mps" and not self.training
+                and not torch.is_grad_enabled()
+                and x.dtype in (torch.float16, torch.bfloat16)):
+            from .mps_kernels import cswin_split_qkv_2d, cswin_unstrip_gate_2d
+            x2d = x[:, 0]
+            qkv_raw = self.qkv.qkv(x2d)
+            if self.qkv_dw is not None:
+                qkv_raw = self.qkv_dw(qkv_raw)
+            fast_split = cswin_split_qkv_2d(qkv_raw, self.num_heads, h_heads, D)
+            if fast_split is not None:
+                q_h, k_h, v_h, q_w, k_w, v_w = fast_split
+                cos_h, sin_h = self.rope.get_cos_sin(1, H, 1, device=x.device, t_stride=t_stride)
+                cos_w, sin_w = self.rope.get_cos_sin(1, 1, W, device=x.device, t_stride=t_stride)
+                q_h, k_h = _apply_qk_norm_rope(
+                    q_h, k_h,
+                    self.q_norm if self.qk_norm else None,
+                    self.k_norm if self.qk_norm else None,
+                    cos_h, sin_h,
+                )
+                q_w, k_w = _apply_qk_norm_rope(
+                    q_w, k_w,
+                    self.q_norm if self.qk_norm else None,
+                    self.k_norm if self.qk_norm else None,
+                    cos_w, sin_w,
+                )
+                attn_h = _mps_sdpa(q_h, k_h, v_h)
+                attn_w = _mps_sdpa(q_w, k_w, v_w)
+                gate_logits = self.attn_gate.proj(x2d)
+                fused_out = cswin_unstrip_gate_2d(
+                    attn_h, attn_w, gate_logits, B, H, W, self.num_heads, h_heads, D)
+                if fused_out is not None:
+                    return self.proj(fused_out).unsqueeze(1)
+
         strip_batch = int(getattr(self, 'inference_strip_batch', 0) or 0)
         if strip_batch > 0 and not self.training and x.device.type == 'mps':
             max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
@@ -2504,13 +2717,14 @@ class FullAttention3D(nn.Module):
             seq = x.reshape(B, N, C)
             q, k, v = self.qkv(seq)
         gate_tokens = x.reshape(B, N, C)
-        if self.qk_norm:
-            q = self.q_norm(q)
-            k = self.k_norm(k)
         cos, sin = self.rope.get_cos_sin(T, H, W, device=x.device,
                                          t_stride=t_stride)
-        q = apply_rotary(q, cos, sin)
-        k = apply_rotary(k, cos, sin)
+        q, k = _apply_qk_norm_rope(
+            q, k,
+            self.q_norm if self.qk_norm else None,
+            self.k_norm if self.qk_norm else None,
+            cos, sin,
+        )
         if query_chunk > 0 and not self.training and N > query_chunk:
             attn = q.new_empty((B, self.num_heads, N, self.head_dim))
             for start in range(0, N, query_chunk):
@@ -2520,10 +2734,10 @@ class FullAttention3D(nn.Module):
                     dropout_p=0.0, is_causal=False)
                 a = self.attn_gate(gate_tokens[:, start:end], a)
                 attn[:, :, start:end] = a
+            attn = attn.transpose(1, 2).reshape(B, N, C)
         else:
             attn = _mps_sdpa(q, k, v)
-            attn = self.attn_gate(gate_tokens, attn)
-        attn = attn.transpose(1, 2).reshape(B, N, C)
+            attn = self.attn_gate.forward_flat(gate_tokens, attn)
         attn = self.proj(attn)
         return attn.reshape(B, T, H, W, C)
 
@@ -2747,12 +2961,13 @@ class FullSpatialAttention2D(nn.Module):
         else:
             tokens = x.reshape(BT, N, C)
             q, k, v = self.qkv(tokens)
-        if self.qk_norm:
-            q = self.q_norm(q)
-            k = self.k_norm(k)
         cos, sin = self.rope.get_cos_sin(H, W, device=x.device)
-        q = apply_rotary(q, cos, sin)
-        k = apply_rotary(k, cos, sin)
+        q, k = _apply_qk_norm_rope(
+            q, k,
+            self.q_norm if self.qk_norm else None,
+            self.k_norm if self.qk_norm else None,
+            cos, sin,
+        )
 
         gate_tokens = x.reshape(BT, N, C)
         if query_chunk > 0 and not self.training and x.device.type == 'mps':
@@ -3210,14 +3425,28 @@ class SwinBlock3D(nn.Module):
             H_w, W_w = self.window_H, self.window_W
             Hp = math.ceil(H / H_w) * H_w
             Wp = math.ceil(W / W_w) * W_w
-            if Hp != H or Wp != W:
-                x = _pad_swin3d(x, Hp - H, Wp - W)
-            region_groups = _shifted_region_groups_3d_cached(
-                T, H, W, Hp, Wp, H_w, W_w, sh, sw)
-            x = _cyclic_shift_3d(x, (0, -sh, -sw))
-            x = self.attn(x, t_stride=t_stride, region_groups=region_groups)
-            x = _cyclic_shift_3d(x, (0, sh, sw))
-            x = x[:, :, :H, :W, :].contiguous()
+            if (T == 1 and H_w == W_w and x.device.type == "mps"
+                    and not self.training and not torch.is_grad_enabled()
+                    and x.dtype in (torch.float16, torch.bfloat16)):
+                region_groups = _shifted_region_groups_2d_cached(
+                    H, W, Hp, Wp, H_w, sh, sw)
+                if self.attn.qkv_dw is None:
+                    x = self.attn(x, t_stride=t_stride, region_groups=region_groups, shift=(sh, sw))
+                else:
+                    if Hp != H or Wp != W:
+                        x = _pad_swin3d(x, Hp - H, Wp - W)
+                    x = _cyclic_shift_3d(x, (0, -sh, -sw))
+                    x = self.attn(x, t_stride=t_stride, region_groups=region_groups,
+                                  out_shift=(sh, sw), out_hw=(H, W))
+            else:
+                if Hp != H or Wp != W:
+                    x = _pad_swin3d(x, Hp - H, Wp - W)
+                region_groups = _shifted_region_groups_3d_cached(
+                    T, H, W, Hp, Wp, H_w, W_w, sh, sw)
+                x = _cyclic_shift_3d(x, (0, -sh, -sw))
+                x = self.attn(x, t_stride=t_stride, region_groups=region_groups)
+                x = _cyclic_shift_3d(x, (0, sh, sw))
+                x = x[:, :, :H, :W, :].contiguous()
         else:
             x = self.attn(x, t_stride=t_stride)
         x = shortcut + (x * gate1 if gate1 is not None else x)
@@ -3515,6 +3744,18 @@ class Downsample4(nn.Module):
             if h % 4 == 0 and w % 4 == 0 and (b * c * 64 * (h // 4) * (w // 4)) <= 2**26:
                 with torch.autocast("mps", enabled=False):
                     use_fp16 = (x.dtype == torch.float16 and self.conv.weight.dtype == torch.float16)
+                    w_t = getattr(self, "_w_t", None)
+                    if use_fp16 and w_t is not None and w_t.device == x.device and w_t.dtype == torch.float16:
+                        from .mps_kernels import im2col_8x8_s4_p2
+                        cols = im2col_8x8_s4_p2(x)
+                        if cols is not None:
+                            if self.conv.bias is not None:
+                                out = torch.addmm(self.conv.bias, cols, w_t)
+                            else:
+                                out = cols @ w_t
+                            y = out.reshape(b, (h // 4) * (w // 4), self.conv.out_channels).transpose(1, 2).reshape(
+                                b, self.conv.out_channels, h // 4, w // 4)
+                            return self.norm(y)
                     dt = torch.float16 if use_fp16 else torch.float32
                     out_dt = torch.float16 if use_fp16 else torch.bfloat16
                     cols = F.unfold(x.to(dt), 8, padding=2, stride=4)

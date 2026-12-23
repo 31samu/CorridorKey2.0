@@ -20,6 +20,7 @@ from pathlib import Path
 import sys
 import threading
 from typing import Callable
+import weakref
 
 import torch
 import torch.nn as nn
@@ -295,17 +296,45 @@ class _PackedGroup:
 
     def rebind(self) -> None:
         buf = self.buffer
-        for mod, attr, off, numel, shape, is_param, swiglu_hidden in self.entries:
+        for mod_ref, attr, off, numel, shape, is_param, extra in self.entries:
+            mod = mod_ref()
+            if mod is None:
+                continue
             view = buf[off:off + numel].view(shape)
             if is_param:
                 mod._parameters[attr] = nn.Parameter(view, requires_grad=False)
             else:
                 mod._buffers[attr] = view
-                if swiglu_hidden is not None:
-                    mod.w_gate._parameters["weight"] = nn.Parameter(
-                        view[:swiglu_hidden], requires_grad=False)
-                    mod.w_up._parameters["weight"] = nn.Parameter(
-                        view[swiglu_hidden:], requires_grad=False)
+                if extra is not None:
+                    kind, dim = extra
+                    if kind == "swiglu_w":
+                        mod.w_gate._parameters["weight"] = nn.Parameter(
+                            view[:dim], requires_grad=False)
+                        mod.w_up._parameters["weight"] = nn.Parameter(
+                            view[dim:], requires_grad=False)
+                    elif kind == "swiglu_b":
+                        mod.w_gate._parameters["bias"] = nn.Parameter(
+                            view[:dim], requires_grad=False)
+                        mod.w_up._parameters["bias"] = nn.Parameter(
+                            view[dim:], requires_grad=False)
+                    elif kind == "mha_qkv_w":
+                        mod.query._parameters["weight"] = nn.Parameter(
+                            view[:dim], requires_grad=False)
+                        mod.key._parameters["weight"] = nn.Parameter(
+                            view[dim:2 * dim], requires_grad=False)
+                        mod.value._parameters["weight"] = nn.Parameter(
+                            view[2 * dim:], requires_grad=False)
+                    elif kind == "mha_qkv_b":
+                        mod.query._parameters["bias"] = nn.Parameter(
+                            view[:dim], requires_grad=False)
+                        mod.key._parameters["bias"] = nn.Parameter(
+                            view[dim:2 * dim], requires_grad=False)
+                        mod.value._parameters["bias"] = nn.Parameter(
+                            view[2 * dim:], requires_grad=False)
+                    elif kind == "down_wt":
+                        in_c, kh, kw = dim
+                        mod.conv._parameters["weight"] = nn.Parameter(
+                            view.t().unflatten(1, (in_c, kh, kw)), requires_grad=False)
 
     def to(self, device: torch.device) -> None:
         if self.buffer.device == device:
@@ -330,16 +359,15 @@ class PackedWeights:
 def pack_module_weights(
     module: nn.Module | None,
     *,
-    min_bytes: int = 16384,
+    min_bytes: int = 0,
     prepacked: list[torch.Tensor] | None = None,
 ) -> PackedWeights | None:
-    """Pack large floating-point parameters and `_w_gu` buffers into flat tensors.
+    """Pack floating-point parameters and fused buffers into flat tensors.
 
-    Leaves tensors smaller than `min_bytes` and custom Metal kernel buffers
-    (`_wv`, `_wg`, `_w_packed`) standalone so `storage_offset == 0` is kept
-    where kernels expect it. Fused SwiGLU `w_gate.weight` and `w_up.weight`
-    are rebound as zero-copy views of `_w_gu` and are not duplicated. Tensors
-    already backed by a buffer in `prepacked` are adopted without copying.
+    Fused SwiGLU (`_w_gu`/`_b_gu`) and RVM self-attention (`_w_qkv`/`_b_qkv`)
+    buffers keep their constituent weights/biases rebound as zero-copy views
+    so they are not duplicated. Tensors already backed by a buffer in
+    `prepacked` are adopted without copying.
     """
     if module is None:
         return None
@@ -348,8 +376,12 @@ def pack_module_weights(
         for buf in prepacked:
             pre_by_ptr[buf.untyped_storage().data_ptr()] = (buf, [])
 
-    # Track SwiGLU modules whose w_gate/w_up share storage with `_w_gu`.
-    swiglu_fused: set[int] = set()
+    # Track modules whose weights/biases share storage with fused buffers.
+    swiglu_w_fused: set[int] = set()
+    swiglu_b_fused: set[int] = set()
+    mha_w_fused: set[int] = set()
+    mha_b_fused: set[int] = set()
+    down_wt_fused: set[int] = set()
     for mod in module.modules():
         w_gu = mod._buffers.get("_w_gu")
         if (isinstance(w_gu, torch.Tensor)
@@ -361,34 +393,113 @@ def pack_module_weights(
                     and wu.untyped_storage().data_ptr() == w_gu.untyped_storage().data_ptr()
                     and wg.shape[0] + wu.shape[0] == w_gu.shape[0]
                     and wg.shape[0] == wu.shape[0]):
-                swiglu_fused.add(id(mod))
+                swiglu_w_fused.add(id(mod))
+        b_gu = mod._buffers.get("_b_gu")
+        if (isinstance(b_gu, torch.Tensor)
+                and hasattr(mod, "w_gate") and hasattr(mod, "w_up")):
+            bg = mod.w_gate._parameters.get("bias")
+            bu = mod.w_up._parameters.get("bias")
+            if (isinstance(bg, torch.Tensor) and isinstance(bu, torch.Tensor)
+                    and bg.untyped_storage().data_ptr() == b_gu.untyped_storage().data_ptr()
+                    and bu.untyped_storage().data_ptr() == b_gu.untyped_storage().data_ptr()
+                    and bg.shape[0] + bu.shape[0] == b_gu.shape[0]
+                    and bg.shape[0] == bu.shape[0]):
+                swiglu_b_fused.add(id(mod))
+        w_qkv = mod._buffers.get("_w_qkv")
+        if (isinstance(w_qkv, torch.Tensor)
+                and hasattr(mod, "query") and hasattr(mod, "key") and hasattr(mod, "value")):
+            wq = mod.query._parameters.get("weight")
+            wk = mod.key._parameters.get("weight")
+            wv = mod.value._parameters.get("weight")
+            if (isinstance(wq, torch.Tensor) and isinstance(wk, torch.Tensor) and isinstance(wv, torch.Tensor)
+                    and wq.untyped_storage().data_ptr() == w_qkv.untyped_storage().data_ptr()
+                    and wk.untyped_storage().data_ptr() == w_qkv.untyped_storage().data_ptr()
+                    and wv.untyped_storage().data_ptr() == w_qkv.untyped_storage().data_ptr()):
+                mha_w_fused.add(id(mod))
+        b_qkv = mod._buffers.get("_b_qkv")
+        if (isinstance(b_qkv, torch.Tensor)
+                and hasattr(mod, "query") and hasattr(mod, "key") and hasattr(mod, "value")):
+            bq = mod.query._parameters.get("bias")
+            bk = mod.key._parameters.get("bias")
+            bv = mod.value._parameters.get("bias")
+            if (isinstance(bq, torch.Tensor) and isinstance(bk, torch.Tensor) and isinstance(bv, torch.Tensor)
+                    and bq.untyped_storage().data_ptr() == b_qkv.untyped_storage().data_ptr()
+                    and bk.untyped_storage().data_ptr() == b_qkv.untyped_storage().data_ptr()
+                    and bv.untyped_storage().data_ptr() == b_qkv.untyped_storage().data_ptr()):
+                mha_b_fused.add(id(mod))
+        w_t = mod._buffers.get("_w_t")
+        if isinstance(w_t, torch.Tensor) and hasattr(mod, "conv"):
+            cw = mod.conv._parameters.get("weight")
+            if (isinstance(cw, torch.Tensor)
+                    and cw.untyped_storage().data_ptr() == w_t.untyped_storage().data_ptr()):
+                down_wt_fused.add(id(mod))
 
     buckets: dict[tuple[torch.device, torch.dtype], list] = {}
     seen_ids: set[int] = set()
 
-    def _register(mod, attr, tensor, is_param, swiglu_hidden):
+    def _register(mod, attr, tensor, is_param, extra):
         ptr = tensor.untyped_storage().data_ptr()
         if ptr in pre_by_ptr:
             pre_by_ptr[ptr][1].append((
-                mod, attr, tensor.storage_offset(), tensor.numel(),
-                tuple(tensor.shape), is_param, swiglu_hidden,
+                weakref.ref(mod), attr, tensor.storage_offset(), tensor.numel(),
+                tuple(tensor.shape), is_param, extra,
             ))
         else:
             buckets.setdefault((tensor.device, tensor.dtype), []).append(
-                (mod, attr, tensor, is_param, swiglu_hidden))
+                (mod, attr, tensor, is_param, extra))
 
     for mod in module.modules():
-        # Collect `_w_gu` buffer when fused so w_gate/w_up stay views of it.
-        if id(mod) in swiglu_fused:
+        if id(mod) in swiglu_w_fused:
             w_gu = mod._buffers["_w_gu"]
             if (w_gu.is_floating_point() and not w_gu.is_meta
                     and w_gu.is_contiguous()
                     and w_gu.numel() * w_gu.element_size() >= min_bytes):
                 hidden = mod.w_gate._parameters["weight"].shape[0]
-                _register(mod, "_w_gu", w_gu, False, hidden)
+                _register(mod, "_w_gu", w_gu, False, ("swiglu_w", hidden))
                 seen_ids.add(id(mod.w_gate._parameters["weight"]))
                 seen_ids.add(id(mod.w_up._parameters["weight"]))
                 seen_ids.add(id(w_gu))
+        if id(mod) in swiglu_b_fused:
+            b_gu = mod._buffers["_b_gu"]
+            if (b_gu.is_floating_point() and not b_gu.is_meta
+                    and b_gu.is_contiguous()
+                    and b_gu.numel() * b_gu.element_size() >= min_bytes):
+                hidden = mod.w_gate._parameters["bias"].shape[0]
+                _register(mod, "_b_gu", b_gu, False, ("swiglu_b", hidden))
+                seen_ids.add(id(mod.w_gate._parameters["bias"]))
+                seen_ids.add(id(mod.w_up._parameters["bias"]))
+                seen_ids.add(id(b_gu))
+        if id(mod) in mha_w_fused:
+            w_qkv = mod._buffers["_w_qkv"]
+            if (w_qkv.is_floating_point() and not w_qkv.is_meta
+                    and w_qkv.is_contiguous()
+                    and w_qkv.numel() * w_qkv.element_size() >= min_bytes):
+                dim = mod.query._parameters["weight"].shape[0]
+                _register(mod, "_w_qkv", w_qkv, False, ("mha_qkv_w", dim))
+                seen_ids.add(id(mod.query._parameters["weight"]))
+                seen_ids.add(id(mod.key._parameters["weight"]))
+                seen_ids.add(id(mod.value._parameters["weight"]))
+                seen_ids.add(id(w_qkv))
+        if id(mod) in mha_b_fused:
+            b_qkv = mod._buffers["_b_qkv"]
+            if (b_qkv.is_floating_point() and not b_qkv.is_meta
+                    and b_qkv.is_contiguous()
+                    and b_qkv.numel() * b_qkv.element_size() >= min_bytes):
+                dim = mod.query._parameters["bias"].shape[0]
+                _register(mod, "_b_qkv", b_qkv, False, ("mha_qkv_b", dim))
+                seen_ids.add(id(mod.query._parameters["bias"]))
+                seen_ids.add(id(mod.key._parameters["bias"]))
+                seen_ids.add(id(mod.value._parameters["bias"]))
+                seen_ids.add(id(b_qkv))
+        if id(mod) in down_wt_fused:
+            w_t = mod._buffers["_w_t"]
+            if (w_t.is_floating_point() and not w_t.is_meta
+                    and w_t.is_contiguous()
+                    and w_t.numel() * w_t.element_size() >= min_bytes):
+                cw = mod.conv._parameters["weight"]
+                _register(mod, "_w_t", w_t, False, ("down_wt", tuple(cw.shape[1:])))
+                seen_ids.add(id(cw))
+                seen_ids.add(id(w_t))
 
         for name, param in mod._parameters.items():
             if param is None or id(param) in seen_ids:
@@ -400,7 +511,7 @@ def pack_module_weights(
                 seen_ids.add(id(param))
 
         for name, buf in mod._buffers.items():
-            if buf is None or id(buf) in seen_ids or name in _SKIP_PACK_BUFFERS:
+            if buf is None or id(buf) in seen_ids:
                 continue
             if (buf.is_floating_point() and not buf.is_meta
                     and buf.is_contiguous()
@@ -426,7 +537,7 @@ def pack_module_weights(
         flat = torch.empty(total, dtype=dtype, device=device)
         entries = []
         for idx in range(len(items)):
-            mod, attr, tensor, is_param, swiglu_hidden = items[idx]
+            mod, attr, tensor, is_param, extra = items[idx]
             off = offsets[idx]
             n = tensor.numel()
             shape = tuple(tensor.shape)
@@ -436,15 +547,40 @@ def pack_module_weights(
                 mod._parameters[attr] = nn.Parameter(view, requires_grad=False)
             else:
                 mod._buffers[attr] = view
-                if swiglu_hidden is not None:
-                    mod.w_gate._parameters["weight"] = nn.Parameter(
-                        view[:swiglu_hidden], requires_grad=False)
-                    mod.w_up._parameters["weight"] = nn.Parameter(
-                        view[swiglu_hidden:], requires_grad=False)
+                if extra is not None:
+                    kind, dim = extra
+                    if kind == "swiglu_w":
+                        mod.w_gate._parameters["weight"] = nn.Parameter(
+                            view[:dim], requires_grad=False)
+                        mod.w_up._parameters["weight"] = nn.Parameter(
+                            view[dim:], requires_grad=False)
+                    elif kind == "swiglu_b":
+                        mod.w_gate._parameters["bias"] = nn.Parameter(
+                            view[:dim], requires_grad=False)
+                        mod.w_up._parameters["bias"] = nn.Parameter(
+                            view[dim:], requires_grad=False)
+                    elif kind == "mha_qkv_w":
+                        mod.query._parameters["weight"] = nn.Parameter(
+                            view[:dim], requires_grad=False)
+                        mod.key._parameters["weight"] = nn.Parameter(
+                            view[dim:2 * dim], requires_grad=False)
+                        mod.value._parameters["weight"] = nn.Parameter(
+                            view[2 * dim:], requires_grad=False)
+                    elif kind == "mha_qkv_b":
+                        mod.query._parameters["bias"] = nn.Parameter(
+                            view[:dim], requires_grad=False)
+                        mod.key._parameters["bias"] = nn.Parameter(
+                            view[dim:2 * dim], requires_grad=False)
+                        mod.value._parameters["bias"] = nn.Parameter(
+                            view[2 * dim:], requires_grad=False)
+                    elif kind == "down_wt":
+                        in_c, kh, kw = dim
+                        mod.conv._parameters["weight"] = nn.Parameter(
+                            view.t().unflatten(1, (in_c, kh, kw)), requires_grad=False)
             # Release the old tensor immediately to avoid holding two full copies.
             items[idx] = None
             del tensor
-            entries.append((mod, attr, off, n, shape, is_param, swiglu_hidden))
+            entries.append((weakref.ref(mod), attr, off, n, shape, is_param, extra))
         groups.append(_PackedGroup(flat, entries))
 
     packed = PackedWeights(groups) if groups else None
@@ -457,11 +593,24 @@ def move_packed(module: nn.Module | None, device: str | torch.device) -> nn.Modu
     if module is None:
         return None
     target = torch.device(device)
-    if hasattr(module, "modules"):
-        for mod in module.modules():
-            packed = mod.__dict__.get("_packed_weights")
-            if packed is not None:
-                packed.to(target)
-    if target.type == "cpu" and not hasattr(module, "modules"):
-        return module.cpu()
-    return module.to(target)
+    if not hasattr(module, "modules"):
+        return module.cpu() if target.type == "cpu" else module.to(target)
+    for mod in module.modules():
+        packed = mod.__dict__.get("_packed_weights")
+        if packed is not None:
+            packed.to(target)
+    # Only move remaining unpacked tensors that are not already on target,
+    # and clear any device-specific eval caches (mirrors nn.Module._apply).
+    for mod in module.modules():
+        for cache_attr in ("_pos_cache", "_posenc_cache", "_eval_cache"):
+            cache = mod.__dict__.get(cache_attr)
+            if isinstance(cache, dict) and cache:
+                cache.clear()
+        for name, param in mod._parameters.items():
+            if param is not None and param.device != target:
+                mod._parameters[name] = nn.Parameter(
+                    param.detach().to(target), requires_grad=param.requires_grad)
+        for name, buf in mod._buffers.items():
+            if buf is not None and buf.device != target:
+                mod._buffers[name] = buf.to(target)
+    return module

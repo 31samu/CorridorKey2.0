@@ -135,20 +135,41 @@ class _MHA(nn.Module):
     def forward(self, q_in: torch.Tensor,
                 k_in: Optional[torch.Tensor] = None,
                 v_in: Optional[torch.Tensor] = None) -> torch.Tensor:
+        is_self = k_in is None and v_in is None
         if k_in is None:
             k_in = q_in
         if v_in is None:
             v_in = k_in
-        q = self.query(q_in)     # (..., Lq, H·D)
-        k = self.key(k_in)       # (..., Lk, H·D)
-        v = self.value(v_in)     # (..., Lk, H·D)
-        # Reshape per head: (..., L, H, D) → (..., H, L, D).
-        def split_heads(x):
-            *lead, L, _ = x.shape
-            return x.view(*lead, L, self.num_heads, self.head_dim).transpose(-3, -2)
-        q = split_heads(q); k = split_heads(k); v = split_heads(v)
-        # Use flash SDPA for speed / memory.
-        attn = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
+        w_qkv = getattr(self, "_w_qkv", None) if is_self else None
+        if (w_qkv is not None and q_in.device.type == "mps"
+                and not self.training and not torch.is_grad_enabled()
+                and w_qkv.device == q_in.device and w_qkv.dtype == q_in.dtype):
+            b_qkv = getattr(self, "_b_qkv", None)
+            qkv_lin = F.linear(q_in, w_qkv, b_qkv)
+            from .mps_kernels import split_qkv
+            fast = split_qkv(qkv_lin, self.num_heads, self.head_dim)
+            if fast is not None:
+                q, k, v = fast
+            else:
+                *lead, L, _ = qkv_lin.shape
+                qkv = qkv_lin.reshape(*lead, L, 3, self.num_heads, self.head_dim)
+                qkv = qkv.permute(*range(len(lead)), -3, -2, -4, -1).contiguous()
+                q, k, v = qkv.unbind(dim=-4)
+        else:
+            q = self.query(q_in)     # (..., Lq, H·D)
+            k = self.key(k_in)       # (..., Lk, H·D)
+            v = self.value(v_in)     # (..., Lk, H·D)
+            # Reshape per head: (..., L, H, D) → (..., H, L, D).
+            def split_heads(x):
+                *lead, L, _ = x.shape
+                return x.view(*lead, L, self.num_heads, self.head_dim).transpose(-3, -2)
+            q = split_heads(q); k = split_heads(k); v = split_heads(v)
+        attn = None
+        if q.device.type == "mps" and not self.training and not torch.is_grad_enabled():
+            from .mps_attention import call as native_call
+            attn = native_call(q, k, v)
+        if attn is None:
+            attn = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
         # (..., H, Lq, D) → (..., Lq, H, D) → (..., Lq, H·D)
         attn = attn.transpose(-3, -2).contiguous()
         attn = attn.reshape(*attn.shape[:-2], self.inner_dim)
@@ -305,6 +326,7 @@ class RVMVideoSiamMAE(nn.Module):
             _build_base_posenc(self.embed_dim, BASE_TOKEN_H, BASE_TOKEN_W),
             persistent=False,
         )
+        self._posenc_cache: dict = {}
 
         # Encoder.
         self.encoder_layers = nn.ModuleList([
@@ -324,6 +346,10 @@ class RVMVideoSiamMAE(nn.Module):
             num_xa_blocks=cfg['rnn_num_xa_blocks'],
         )
 
+    def _apply(self, fn, recurse=True):
+        self._posenc_cache.clear()
+        return super()._apply(fn, recurse=recurse)
+
     # -- internals -------------------------------------------------------
 
     def _tokenize(self, frames_bt: torch.Tensor) -> torch.Tensor:
@@ -335,7 +361,14 @@ class RVMVideoSiamMAE(nn.Module):
         # Channel-last token layout.
         x = x.permute(0, 2, 3, 1)                             # (B·T, h, w, D)
         # Add posenc (resized from base 16×16 if needed).
-        posenc = _resize_posenc(self.base_posenc, h, w)       # (h, w, D)
+        key = (h, w, self.base_posenc.device, self.base_posenc.dtype)
+        posenc = self._posenc_cache.get(key)
+        if posenc is None:
+            posenc = _resize_posenc(self.base_posenc.float(), h, w).to(x.dtype)
+            if not self.training and not torch.is_grad_enabled():
+                if len(self._posenc_cache) >= 4:
+                    self._posenc_cache.clear()
+                self._posenc_cache[key] = posenc
         x = x + posenc
         # Flatten spatial and prepend CLS.
         x = x.reshape(BT, h * w, D)

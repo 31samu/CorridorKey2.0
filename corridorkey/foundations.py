@@ -11,6 +11,7 @@ Outputs are normalized per-channel via precomputed mean/std (loaded via
 Stats are precomputed and shipped alongside the model weights.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -30,6 +31,52 @@ from .fast_load import load_safetensors_streaming, skip_param_init
 # ---------------------------------------------------------------------------
 
 
+_MOGE_MPS_ATTN_CLASSES: dict[type, type] = {}
+
+
+def _wrap_moge_mps_attention(moge_model: nn.Module) -> None:
+    """Use fused Metal split_qkv + native MPSGraph SDPA inside MoGe's ViT blocks."""
+    encoder = getattr(moge_model, "encoder", None)
+    backbone = getattr(encoder, "backbone", None)
+    blocks = getattr(backbone, "blocks", None)
+    if blocks is None:
+        return
+    for blk in blocks:
+        attn = getattr(blk, "attn", None)
+        if attn is None or getattr(attn, "_mps_fast_wrapped", False):
+            continue
+        base_cls = attn.__class__
+        wrapped_cls = _MOGE_MPS_ATTN_CLASSES.get(base_cls)
+        if wrapped_cls is None:
+            class _MPSMoGeAttention(base_cls):
+                _mps_fast_wrapped = True
+
+                def forward(self, x: torch.Tensor, attn_bias=None) -> torch.Tensor:
+                    if (attn_bias is None and x.device.type == "mps"
+                            and not self.training and not torch.is_grad_enabled()):
+                        b, n, c = x.shape
+                        head_dim = c // self.num_heads
+                        qkv_lin = self.qkv(x)
+                        from .mps_kernels import split_qkv
+                        fast_qkv = split_qkv(qkv_lin, self.num_heads, head_dim)
+                        if fast_qkv is not None:
+                            q, k, v = fast_qkv
+                        else:
+                            qkv = qkv_lin.reshape(b, n, 3, self.num_heads, head_dim).permute(2, 0, 3, 1, 4)
+                            q, k, v = qkv.unbind(0)
+                        from .mps_attention import call as native_call
+                        out = native_call(q, k, v)
+                        if out is None:
+                            out = F.scaled_dot_product_attention(q, k, v)
+                        out = out.transpose(1, 2).reshape(b, n, c)
+                        return self.proj(out)
+                    return super().forward(x, attn_bias)
+
+            wrapped_cls = _MPSMoGeAttention
+            _MOGE_MPS_ATTN_CLASSES[base_cls] = wrapped_cls
+        attn.__class__ = wrapped_cls
+
+
 def _load_moge_encoder(checkpoint):
     from moge.model.modules import DINOv2Encoder
 
@@ -46,6 +93,7 @@ def _load_moge_encoder(checkpoint):
             raise ValueError(f"Unexpected MoGe dtype for {name}")
     model.load_state_dict(weights, strict=True, assign=True)
     model.encoder.enable_pytorch_native_sdpa()
+    _wrap_moge_mps_attention(model)
     return model.eval().requires_grad_(False)
 
 
@@ -423,32 +471,52 @@ class FrozenFoundations(nn.Module):
         self.rvm_variant = rvm_variant if self.use_rvm else None
 
         self.moge_checkpoint = str(moge_checkpoint) if use_moge else None
-        self.moge = (
-            build_moge_vitb(device=device, checkpoint=self.moge_checkpoint, encoder_only=encoder_only)
-            if use_moge else None
-        )
-        self.cradio = build_cradio_so400m(
-            repo=cradio_repo, device=device,
-            fast=encoder_only, bf16=bf16_weights, fp16=fp16_cradio,
-        ) if use_cradio else None
 
-        # RVM (Recurrent Video MAE from google-deepmind/representations4d).
-        # Stateful across frames; input in [0, 1] (no ImageNet norm).
-        if self.use_rvm:
+        def _load_moge():
+            return (
+                build_moge_vitb(device=device, checkpoint=self.moge_checkpoint, encoder_only=encoder_only)
+                if use_moge else None
+            )
+
+        def _load_cradio():
+            return (
+                build_cradio_so400m(
+                    repo=cradio_repo, device=device,
+                    fast=encoder_only, bf16=bf16_weights, fp16=fp16_cradio,
+                )
+                if use_cradio else None
+            )
+
+        def _load_rvm():
+            if not self.use_rvm:
+                return None
             from .rvm import RVMVideoSiamMAE, load_rvm_npz
             if encoder_only:
                 with skip_param_init():
-                    self.rvm = RVMVideoSiamMAE(variant=rvm_variant)
+                    m = RVMVideoSiamMAE(variant=rvm_variant)
             else:
-                self.rvm = RVMVideoSiamMAE(variant=rvm_variant).to(device)
-            load_rvm_npz(self.rvm, rvm_ckpt, strict_load=True, verbose=True)
+                m = RVMVideoSiamMAE(variant=rvm_variant).to(device)
+            load_rvm_npz(m, rvm_ckpt, strict_load=True, verbose=True)
             if encoder_only and torch.device(device).type != "cpu":
-                self.rvm = self.rvm.to(device)
-            for p in self.rvm.parameters():
+                m = m.to(device)
+            for p in m.parameters():
                 p.requires_grad_(False)
-            self.rvm.eval()
+            return m.eval()
+
+        # Load independent frozen foundation backbones concurrently on CPU.
+        if encoder_only and torch.device(device).type == "cpu" and (
+                int(use_moge) + int(use_cradio) + int(self.use_rvm) >= 2):
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_moge = pool.submit(_load_moge)
+                f_cradio = pool.submit(_load_cradio)
+                f_rvm = pool.submit(_load_rvm)
+                self.moge = f_moge.result()
+                self.cradio = f_cradio.result()
+                self.rvm = f_rvm.result()
         else:
-            self.rvm = None
+            self.moge = _load_moge()
+            self.cradio = _load_cradio()
+            self.rvm = _load_rvm()
 
         # Per-channel output stats (buffers for state-dict persistence).
         # Shapes: (C,). Default 0/1 → pass-through.
@@ -576,10 +644,20 @@ class FrozenFoundations(nn.Module):
             assert rgb_moge is not None, "MoGe enabled but rgb_moge not provided"
             Bm, _, Hm, Wm = rgb_moge.shape
             base_h, base_w = Hm // 14, Wm // 14
-            moge_feat, _ = self.moge.encoder(
-                rgb_moge, base_h, base_w, return_class_token=True,
+            use_moge_fp16 = (
+                rgb_moge.device.type == "mps"
+                and getattr(self.moge, "_mps_fp16", False)
             )
-            moge_feat = moge_feat.float()
+            if use_moge_fp16:
+                with torch.autocast("mps", enabled=False):
+                    moge_feat, _ = self.moge.encoder(
+                        rgb_moge.half(), base_h, base_w, return_class_token=True,
+                    )
+            else:
+                moge_feat, _ = self.moge.encoder(
+                    rgb_moge, base_h, base_w, return_class_token=True,
+                )
+            moge_feat = moge_feat.contiguous().float()
             mean = self.moge_mean.to(moge_feat.device, moge_feat.dtype).view(1, -1, 1, 1)
             std  = self.moge_std.to(moge_feat.device, moge_feat.dtype).view(1, -1, 1, 1)
             moge_feat = (moge_feat - mean) / std.clamp(min=1e-6)
@@ -592,9 +670,17 @@ class FrozenFoundations(nn.Module):
         # shouldn't also run RVM inline.
         if self.rvm is not None and rgb_rvm is not None:
             # rgb_rvm: (B, T, 3, H, W). No mean/std norm — RVM wants [0, 1].
-            rvm_feat, new_state = self.rvm(rgb_rvm, state=rvm_state)   # (B, T, D, h, w)
+            use_rvm_fp16 = (
+                rgb_rvm.device.type == "mps"
+                and getattr(self.rvm, "_mps_fp16", False)
+            )
+            if use_rvm_fp16:
+                with torch.autocast("mps", enabled=False):
+                    rvm_feat, new_state = self.rvm(rgb_rvm.half(), state=rvm_state)
+            else:
+                rvm_feat, new_state = self.rvm(rgb_rvm, state=rvm_state)   # (B, T, D, h, w)
             B_r, T_r, D_r, h_r, w_r = rvm_feat.shape
-            rvm_feat = rvm_feat.reshape(B_r * T_r, D_r, h_r, w_r).float()
+            rvm_feat = rvm_feat.reshape(B_r * T_r, D_r, h_r, w_r).contiguous().float()
             mean = self.rvm_mean.to(rvm_feat.device, rvm_feat.dtype).view(1, -1, 1, 1)
             std  = self.rvm_std.to(rvm_feat.device, rvm_feat.dtype).view(1, -1, 1, 1)
             rvm_feat = (rvm_feat - mean) / std.clamp(min=1e-6)

@@ -152,8 +152,8 @@ def test_prepare_mps_fp16_preserves_state_dict_and_rope_periods():
 
     assert set(model.state_dict().keys()) == before_keys
     assert model._mps_stage_dtype == torch.float16
-    assert model.foundations.moge.encoder[0].weight.dtype == torch.bfloat16
-    assert model.foundations.moge.encoder[1].weight.dtype == torch.float32
+    assert model.foundations.moge.encoder[0].weight.dtype == torch.float16
+    assert model.foundations.moge.encoder[1].weight.dtype == torch.float16
     assert model.stage1.mlp.w_gate.weight.dtype == torch.float16
     assert hasattr(model.stage1.mlp, "_w_gu") and model.stage1.mlp._w_gu.dtype == torch.float16
     assert hasattr(model.stage1.dw, "_wv") and hasattr(model.stage2[0], "_w_packed")
@@ -346,3 +346,202 @@ def test_cached_model_frames_does_not_retain_full_overlapping_chunk(tmp_path):
     )
     frame_bytes = 3 * 16 * 16 * 2
     assert all(f is not None and f.untyped_storage().nbytes() == frame_bytes for f in cache)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("dim", [64, 80, 96])
+def test_metal_rms_norm_rope_matches_separate(dtype, dim):
+    torch.manual_seed(21)
+    x = torch.randn(2, 4, 25, dim, device="mps", dtype=dtype)
+    w = torch.randn(dim, device="mps", dtype=dtype)
+    cos = torch.randn(25, dim // 2, device="mps", dtype=dtype)
+    sin = torch.randn(25, dim // 2, device="mps", dtype=dtype)
+    with torch.inference_mode():
+        fused = mps_kernels.rms_norm_rope(x, w, 1e-6, cos, sin)
+        separate = apply_rotary(mps_kernels.rms_norm(x, w, 1e-6), cos, sin)
+    assert fused is not None
+    assert torch.equal(fused.cpu(), separate.cpu())
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("qkv_dw_kernel", [0, 7])
+def test_cswin_2d_and_3d_t1_fused_match_cpu(dtype, qkv_dw_kernel):
+    torch.manual_seed(22)
+    tol = 5e-2 if dtype == torch.bfloat16 else 1e-2
+    blk2 = blocks.CSwinBlock2D(32, 4, qkv_dw_kernel=qkv_dw_kernel).eval()
+    nn.init.normal_(blk2.attn.proj.weight, std=0.1)
+    nn.init.normal_(blk2.mlp.w_down.weight, std=0.1)
+    x2 = torch.randn(2, 12, 16, 32)
+    with torch.inference_mode():
+        ref2 = blk2(x2)
+        got2 = blk2.to("mps", dtype=dtype)(x2.to("mps", dtype=dtype)).float().cpu()
+    torch.testing.assert_close(got2, ref2, atol=tol, rtol=tol)
+
+    blk3 = blocks.CSwinBlock3D(32, 4, qkv_dw_kernel=qkv_dw_kernel).eval()
+    nn.init.normal_(blk3.attn.proj.weight, std=0.1)
+    nn.init.normal_(blk3.mlp.w_down.weight, std=0.1)
+    x3 = torch.randn(2, 1, 12, 16, 32)
+    with torch.inference_mode():
+        ref3 = blk3(x3)
+        got3 = blk3.to("mps", dtype=dtype)(x3.to("mps", dtype=dtype)).float().cpu()
+    torch.testing.assert_close(got3, ref3, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("qkv_dw_kernel", [0, 7])
+@pytest.mark.parametrize("shift", [(0, 0), (4, 4), (4, 0), (0, 4)])
+def test_swin_block_3d_t1_fast_path_matches_cpu(qkv_dw_kernel, shift):
+    torch.manual_seed(23)
+    blk = blocks.SwinBlock3D(32, 4, window_H=8, window_W=8, shift=shift,
+                             qkv_dw_kernel=qkv_dw_kernel).eval()
+    nn.init.normal_(blk.attn.proj.weight, std=0.1)
+    nn.init.normal_(blk.mlp.w_down.weight, std=0.1)
+    x_cpu = torch.randn(2, 1, 18, 22, 32)
+    with torch.inference_mode():
+        expected = blk(x_cpu)
+        actual = blk.to("mps", dtype=torch.float16)(x_cpu.to("mps", dtype=torch.float16)).float().cpu()
+    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+
+
+def test_downsample4_pretransposed_fp16_matches_conv2d():
+    from corridorkey.fast_load import move_packed, pack_module_weights
+    from corridorkey.runtime import _prepare_mps_stage_buffers
+
+    torch.manual_seed(24)
+    ds = blocks.Downsample4(16, 32, norm=False).eval().half()
+    before_keys = set(ds.state_dict().keys())
+    x = torch.randn(2, 16, 16, 20, dtype=torch.float16)
+    with torch.inference_mode():
+        expected = F.conv2d(x.float(), ds.conv.weight.float(), ds.conv.bias.float(), stride=4, padding=2)
+    _prepare_mps_stage_buffers(ds, fuse_swiglu=True)
+    assert hasattr(ds, "_w_t")
+    assert ds.conv.weight.untyped_storage().data_ptr() == ds._w_t.untyped_storage().data_ptr()
+    assert set(ds.state_dict().keys()) == before_keys
+    pack_module_weights(ds)
+    move_packed(ds, "mps")
+    with torch.inference_mode():
+        actual = ds(x.to("mps")).float().cpu()
+    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+
+
+def test_project_patches_fp16_banded_matches_full():
+    torch.manual_seed(25)
+    conv = nn.ConvTranspose2d(16, 4, 32, stride=16, padding=8).half().to("mps")
+    x = torch.randn(2, 10, 12, 16, device="mps", dtype=torch.float16) * 0.25
+    with torch.inference_mode():
+        full = _project_patches(x, conv, max_tokens=4096)
+        banded = _project_patches(x, conv, max_tokens=24)  # 2 rows per band
+    assert torch.equal(full.cpu(), banded.cpu())
+
+
+def test_rvm_fused_qkv_matches_unfused():
+    from corridorkey.fast_load import move_packed, pack_module_weights
+    from corridorkey.runtime import _prepare_mps_rvm_buffers
+    from corridorkey.rvm import _MHA
+
+    torch.manual_seed(26)
+    mha = _MHA(64, 4, 16).eval().half()
+    before_keys = set(mha.state_dict().keys())
+    x = torch.randn(2, 17, 64, dtype=torch.float16)
+    with torch.inference_mode():
+        ref = mha.to("mps")(x.to("mps")).float().cpu()
+    mha.cpu()
+    _prepare_mps_rvm_buffers(mha)
+    assert set(mha.state_dict().keys()) == before_keys
+    assert mha.query.weight.untyped_storage().data_ptr() == mha._w_qkv.untyped_storage().data_ptr()
+    pack_module_weights(mha)
+    move_packed(mha, "mps")
+    with torch.inference_mode():
+        got = mha(x.to("mps")).float().cpu()
+    torch.testing.assert_close(got, ref, atol=5e-3, rtol=5e-3)
+
+
+def test_metal_shader_library_compiles_on_mps():
+    if hasattr(torch.mps, "compile_shader"):
+        assert mps_kernels._library() is not None
+
+
+def test_pack_module_weights_releases_without_gc():
+    from corridorkey.fast_load import move_packed, pack_module_weights
+
+    class RootWithBuffers(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("small_stat", torch.ones(4, dtype=torch.float32))
+            self.lin = nn.Linear(1024, 1024, bias=True).half()
+
+    torch.mps.empty_cache()
+    base_alloc = torch.mps.current_allocated_memory()
+    mod = RootWithBuffers()
+    pack_module_weights(mod, min_bytes=0)
+    move_packed(mod, "mps")
+    torch.mps.synchronize()
+    assert torch.mps.current_allocated_memory() > base_alloc + 1_000_000
+    # Deleting the root module must release its packed GPU buffers immediately
+    # by reference counting (no root -> _packed_weights -> root cycle).
+    del mod
+    torch.mps.empty_cache()
+    assert torch.mps.current_allocated_memory() <= base_alloc + 65_536
+
+
+def test_hann_stage1_single_frame_batch_hint_parity(tmp_path):
+    from corridorkey.runtime import hann_stage1_stream
+    import numpy as np
+
+    class RecordingStage1(nn.Module):
+        d_16 = 4
+        cradio_dim = 4
+
+        def __init__(self):
+            super().__init__()
+            self.p = nn.Parameter(torch.zeros(1))
+            self.seen_batches = []
+
+        def forward(self, rgb, hint, moge, *, hint_quality=None, **kwargs):
+            self.seen_batches.append(rgb.shape[0])
+            b, t, _, h, w = rgb.shape
+            # Combine rgb mean, hint mean, and hint_quality so any mismatch shows up.
+            out = torch.empty(b, t, 4, h // 16, w // 16, device=rgb.device, dtype=torch.float32)
+            for i in range(b):
+                out[i, :, 0] = rgb[i].float().mean()
+                out[i, :, 1] = hint[i].float().mean()
+                out[i, :, 2] = hint_quality[i].float().mean()
+                out[i, :, 3] = moge[i].float().mean()
+            return {"baton": out, "aux": None, "bottleneck": None}
+
+    def run_mode(mps_opt: bool):
+        model = nn.Module()
+        model.stage1 = RecordingStage1().to("mps")
+        model.foundations = nn.Module()
+        model.foundations.rvm = None
+        model._mps_optimized = mps_opt
+        model._mps_stage_dtype = torch.float16
+        meta = {"num_frames": 3, "shape_hw": (16, 16)}
+        cached_frames = [
+            torch.full((3, 16, 16), float(i + 1) * 0.25, dtype=torch.bfloat16)
+            for i in range(3)
+        ]
+        moge_t = torch.arange(3 * 4, dtype=torch.float16).reshape(3, 4, 1, 1) * 0.1
+        cradio_t = torch.zeros(3, 4, 1, 1, dtype=torch.float16)
+        hint0 = torch.full((1, 16, 16), 0.75, dtype=torch.float32)
+        batons = [None] * 3
+        hann_stage1_stream(
+            model, "unused", meta, reader_cls=None, reader_kind="frame_dir",
+            chunk=1, stride=1, baton_path=tmp_path / f"baton_{mps_opt}.f16",
+            initial_hint=hint0, initial_hint_quality=0.95,
+            full_hint_video_path=None, full_hint_quality=0.95,
+            rvm_path=None,
+            foundation_paths={
+                "moge_tensor": moge_t, "moge_shape": tuple(moge_t.shape),
+                "cradio_tensor": cradio_t, "cradio_shape": tuple(cradio_t.shape),
+            },
+            carry_hint_from_aux=False, carry_hint_quality=0.95,
+            on_baton_frames=None, cached_model_frames=cached_frames,
+            cached_batons=batons,
+        )
+        return np.stack(batons, axis=0), model.stage1.seen_batches
+
+    ref, ref_batches = run_mode(False)
+    batched, opt_batches = run_mode(True)
+    assert ref_batches == [1, 1, 1]
+    assert opt_batches == [2, 1]
+    np.testing.assert_allclose(batched, ref, atol=1e-3, rtol=1e-3)
