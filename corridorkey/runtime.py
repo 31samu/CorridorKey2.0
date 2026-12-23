@@ -6,7 +6,7 @@ import sys
 import tempfile
 from contextlib import ExitStack, nullcontext
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import threading
 
@@ -1005,14 +1005,17 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                        carry_hint_quality: float,
                        on_baton_frames,
                        cached_model_frames: list | None = None,
-                       cached_batons: list | None = None,
-                       rvm_dim: int | None = None):
+                       cached_batons: list | np.ndarray | None = None,
+                       rvm_dim: int | None = None,
+                       window_offset: int = 0, total_windows: int | None = None):
     device = next(model.stage1.parameters()).device
     T_all = int(meta["num_frames"])
     H, W = meta["shape_hw"]
     d_16 = model.stage1.d_16
     h16, w16 = H // 16, W // 16
     starts = window_starts(T_all, chunk, stride)
+    if total_windows is None:
+        total_windows = len(starts)
     overlap = max(0, chunk - stride)
     baton_fp16 = rvm_map = cradio_map = moge_map = None
     rvm_tensor = moge_tensor = cradio_tensor = None
@@ -1179,7 +1182,7 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                     empty_cache(device)
                 for i_win in range(b_start, b_end):
                     tw = starts[i_win]
-                    print(f"      window {i_win + 1}/{len(starts)} [{tw}:{tw + 1}]", flush=True)
+                    print(f"      window {window_offset + i_win + 1}/{total_windows} [{tw}:{tw + 1}]", flush=True)
             synchronize(device)
             if baton_fp16 is not None:
                 baton_fp16.flush()
@@ -1310,7 +1313,7 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                 if device.type == "mps" and (overlap > 0 or H * W > 1280 * 768):
                     # Release unused Metal buffers between large or overlapping windows.
                     empty_cache(device)
-                print(f"      window {i + 1}/{len(starts)} [{t0}:{t1}]", flush=True)
+                print(f"      window {window_offset + i + 1}/{total_windows} [{t0}:{t1}]", flush=True)
             synchronize(device)
             flush_before(T_all + 1)
             if baton_fp16 is not None:
@@ -1481,9 +1484,71 @@ def _render_predictions_torch(meta: dict, outputs: set[str],
     return rendered
 
 
+@dataclass
+class _TemporalPass:
+    timeline: slice
+    meta: dict
+    frames: list | None
+    prefix: Path
+    motion: Path | None
+    features: dict | None = None
+
+
+def _hint_passes(meta, index, initial_hint_path, hint_video_path):
+    """Return timeline slices in write order. Forward owns the shared frame."""
+    count = int(meta["num_frames"])
+    if not 0 <= index < count:
+        raise ValueError(f"--hint_frame_index must be in [0, {count - 1}], got {index}")
+    if index == 0:
+        return [slice(None)]
+    if "frame_paths" not in meta:
+        raise ValueError("--hint_frame_index requires a frame directory")
+    if none_path(initial_hint_path) is None or none_path(hint_video_path) is not None:
+        raise ValueError("--hint_frame_index requires --hint_first_frame without --hint_video")
+    passes = [slice(index, None, -1)]
+    if index < count - 1:
+        passes.append(slice(index, None))
+    return passes
+
+
+def _run_temporal_passes(inputs, cached_batons, cached_model_frames, baton_path,
+                         shape, model, input_path, **options):
+    directional = inputs[0].timeline.step == -1
+    if len(inputs) > 1:
+        counts = [len(window_starts(part.meta["num_frames"], options["chunk"], options["stride"]))
+                  for part in inputs]
+        options.update(window_offset=0, total_windows=sum(counts))
+    with ExitStack() as storage:
+        if directional and cached_batons is None:
+            # A reverse view writes directly to the original frame positions.
+            ordered = np.memmap(baton_path, dtype=np.float16, mode="w+", shape=shape)
+            storage.callback(_close_memmap, ordered)
+        for i, segment in enumerate(inputs):
+            timeline = segment.timeline
+            target = cached_batons
+            if directional:
+                target = (ordered[timeline] if cached_batons is None
+                          else [None] * segment.meta["num_frames"])
+                print(f"    Hint pass: {'backward' if timeline.step == -1 else 'forward'}")
+            hann_stage1_stream(
+                model, input_path, segment.meta, baton_path=baton_path,
+                rvm_path=segment.motion, foundation_paths=segment.features,
+                cached_model_frames=segment.frames, cached_batons=target, **options)
+            if directional:
+                if cached_batons is not None:
+                    cached_batons[timeline] = target
+                if cached_model_frames is not None:
+                    cached_model_frames[timeline] = segment.frames
+            if len(inputs) > 1:
+                options["window_offset"] += counts[i]
+            segment.features = None
+            segment.frames = None
+
+
 def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                   writer_cfg: WriterConfig, *, initial_hint_path: str | None,
-                  hint_video_path: str | None, release_stages: bool = False):
+                  hint_video_path: str | None, release_stages: bool = False,
+                  hint_frame_index: int = 0):
     device = model_device(model)
     input_path = str(input_path)
     output_dir = str(output_dir)
@@ -1516,6 +1581,14 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
     H, W = meta["shape_hw"]
     if cfg.auto_vram:
         apply_auto_vram(cfg, (H, W), T_all, device)
+    passes = _hint_passes(meta, hint_frame_index, initial_hint_path, hint_video_path)
+    if hint_frame_index:
+        # Stage 2 must wait for chronological batons, even on streaming profiles.
+        cfg = replace(cfg, low_vram=True)
+        longest = max(hint_frame_index + 1, T_all - hint_frame_index)
+        if longest > cfg.hann_chunk and (not cfg.carry_hint or cfg.hann_stride >= cfg.hann_chunk):
+            print("  [WARNING] The hint only guides the first window in each direction. "
+                  "Use overlapping windows and enable carry to propagate it farther.")
     H_out, W_out = meta["output_hw"]
     meta["cutout_linear"] = cfg.cutout_linear
     meta["despill_strength"] = cfg.despill_strength
@@ -1574,6 +1647,7 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                     sf.write(f"EXR Compression: {cfg.exr_compression}\n")
                     sf.write(f"EXR Pixel Type: {cfg.exr_dtype}\n")
                 sf.write(f"Hint First Frame: {initial_hint_path}\n")
+                sf.write(f"Hint Frame Index: {hint_frame_index}\n")
                 sf.write(f"Hint Video: {hint_video_path}\n")
                 sf.write(f"Hint Quality (Trust): {cfg.hint_quality}\n")
                 sf.write(f"Carry Hint: {cfg.carry_hint}\n")
@@ -1617,7 +1691,22 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
         if model.foundations.rvm is not None:
             rvm_dim = model.foundations.rvm.embed_dim
             rvm_feat_path = rvm_path
-        foundation_paths = None
+        inputs = []
+        for timeline in passes:
+            part = meta
+            frames = cached_model_frames
+            prefix, motion = foundation_prefix, rvm_feat_path
+            if hint_frame_index:
+                paths = meta["frame_paths"][timeline]
+                part = dict(meta, frame_paths=paths, num_frames=len(paths))
+                frames = [None] * len(paths) if cached_model_frames is not None else None
+                if timeline.step == -1:
+                    scratch = Path(writer_cleanup.enter_context(
+                        tempfile.TemporaryDirectory(dir=cfg.temp_dir)))
+                    prefix = scratch / foundation_prefix.name
+                    motion = scratch / rvm_path.name if rvm_feat_path else None
+            inputs.append(_TemporalPass(timeline, part, frames, prefix, motion))
+        del frames
         if cfg.low_vram or rvm_feat_path is not None:
             foundation_chunk = max(1, int(cfg.low_vram_foundation_chunk))
             rvm_chunk = max(1, min(int(cfg.hann_chunk), 8))
@@ -1640,13 +1729,13 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 and getattr(model, "_mps_stage_dtype", None) == torch.float16
                 and T_all * vfm_c * (H // 64) * (W // 64) * 2 <= 128 * 1024 * 1024
             )
-            foundation_paths = precompute_features(
-                model, input_path, meta, reader_kind=reader_kind, rvm_path=rvm_feat_path,
-                rvm_chunk=rvm_chunk,
-                foundation_prefix=foundation_prefix if cfg.low_vram else None,
-                foundation_chunk=foundation_chunk,
-                cached_model_frames=cached_model_frames if cfg.low_vram else None,
-                in_memory=in_mem_vfm)
+            for segment in inputs:
+                segment.features = precompute_features(
+                    model, input_path, segment.meta, reader_kind=reader_kind,
+                    rvm_path=segment.motion, rvm_chunk=rvm_chunk,
+                    foundation_prefix=segment.prefix if cfg.low_vram else None,
+                    foundation_chunk=foundation_chunk,
+                    cached_model_frames=segment.frames, in_memory=in_mem_vfm)
         if cfg.low_vram:
             _clear_foundation_caches(model.foundations)
             if release_stages:
@@ -1701,21 +1790,20 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 and T_all * model.stage1.d_16 * (H // 16) * (W // 16) * 2 <= 256 * 1024 * 1024):
             cached_batons = [None] * T_all
 
-        hann_stage1_stream(
-            model, input_path, meta, reader_cls=reader_cls,
+        _run_temporal_passes(
+            inputs, cached_batons, cached_model_frames, baton_path,
+            (T_all, model.stage1.d_16, H // 16, W // 16),
+            model, input_path,
+            reader_cls=reader_cls,
             reader_kind=reader_kind, chunk=cfg.hann_chunk, stride=cfg.hann_stride,
-            baton_path=baton_path, initial_hint=initial_hint,
+            initial_hint=initial_hint,
             initial_hint_quality=cfg.hint_quality,
             full_hint_video_path=hint_video_path,
             full_hint_quality=cfg.hint_quality,
-            rvm_path=rvm_feat_path, foundation_paths=foundation_paths,
             carry_hint_from_aux=cfg.carry_hint,
             carry_hint_quality=cfg.carry_hint_quality,
             on_baton_frames=None if cfg.low_vram else write_prediction_batches,
-            cached_model_frames=cached_model_frames,
-            cached_batons=cached_batons,
             rvm_dim=rvm_dim)
-        foundation_paths = None
 
         if cfg.low_vram:
             d_16 = model.stage1.d_16

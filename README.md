@@ -709,6 +709,26 @@ python infer.py \
   --hint_quality 0.95
 ```
 
+For a directory of frames, choose a single matte anywhere in the shot with
+`--hint_frame_index`. The index starts at zero in the analyzed sequence,
+so this example uses the 40th image.
+
+```
+python infer.py \
+  --input shot_frames \
+  --output_dir out_custom \
+  --hint_first_frame matte_frame_0040.png \
+  --hint_frame_index 39
+```
+
+A nonzero index runs temporal analysis backward and forward from the matte,
+with separate motion and carry state. Reconstruction uses the low-memory
+pipeline and writes frames in the original order. The forward pass supplies
+the shared frame. Selecting the last frame runs only the backward pass.
+Hint propagation between windows requires overlap and carry. Index zero
+keeps the usual first-frame behavior. Nonzero indices require a frame
+directory and cannot be combined with `--hint_video`.
+
 Full hint video, trusting the provided hint on every pass:
 
 ```

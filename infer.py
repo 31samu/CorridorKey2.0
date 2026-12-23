@@ -81,7 +81,10 @@ def main():
                     help="Use FP32 patch projection for the MPS Stage 2 output. Includes --mps_bf16. "
                          "Small pixel differences are possible.")
     ap.add_argument("--hint_first_frame", default=None,
-                    help="Optional matte image/dir; first frame only.")
+                    help="Optional matte image/dir for the selected frame (default: first).")
+    ap.add_argument("--hint_frame_index", type=int, default=0,
+                    help="Zero-based position of --hint_first_frame within a frame directory. "
+                         "Analyze outward from this frame in both directions.")
     ap.add_argument("--hint_video", default=None,
                     help="Optional full-frame hint video or frame directory.")
     ap.add_argument("--hint_quality", type=float, default=0.95)
@@ -215,6 +218,7 @@ def main():
         infer_cfg,
         writer_cfg,
         initial_hint_path=args.hint_first_frame,
+        hint_frame_index=args.hint_frame_index,
         hint_video_path=args.hint_video,
         # Keep stages intact when a wrapper (such as a persistent worker) swaps load_model.
         release_stages=load_model is _DEFAULT_LOAD_MODEL,
