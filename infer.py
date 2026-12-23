@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import os
 import tempfile
+import time
 
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -44,6 +45,20 @@ def _parse_outputs(values):
     if bad:
         raise ValueError(f"unsupported --outputs value(s): {bad}")
     return out
+
+
+def _wait_for_input_ready() -> None:
+    """Optionally wait for an external producer (such as Blender baking) after load_model."""
+    ready = os.environ.get("CORRIDORKEY_WAIT_INPUT_READY")
+    if not ready:
+        return
+    ready_path = Path(ready)
+    abort_raw = os.environ.get("CORRIDORKEY_WAIT_INPUT_ABORT")
+    abort_path = Path(abort_raw) if abort_raw else None
+    while not ready_path.is_file():
+        if abort_path is not None and abort_path.is_file():
+            raise SystemExit(1)
+        time.sleep(0.01)
 
 
 def main():
@@ -192,6 +207,7 @@ def main():
                        mps_bf16=args.mps_bf16, mps_fp16=args.mps_fp16,
                        mps_fast_reconstruction=args.mps_fast_reconstruction,
                        defer_stages=defer)
+    _wait_for_input_ready()
     run_inference(
         model,
         args.input,

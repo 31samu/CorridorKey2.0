@@ -90,3 +90,30 @@ def test_exr_workers_keep_frame_numbers(monkeypatch, tmp_path):
     finally:
         writer.release()
     assert written == {f"frame_{i:06d}.exr": i for i in range(8)}
+
+
+def test_wait_for_input_ready(monkeypatch, tmp_path):
+    import infer
+
+    monkeypatch.delenv("CORRIDORKEY_WAIT_INPUT_READY", raising=False)
+    monkeypatch.delenv("CORRIDORKEY_WAIT_INPUT_ABORT", raising=False)
+    infer._wait_for_input_ready()
+
+    ready = tmp_path / "bake.ready"
+    abort = tmp_path / "bake.abort"
+    monkeypatch.setenv("CORRIDORKEY_WAIT_INPUT_READY", str(ready))
+    monkeypatch.setenv("CORRIDORKEY_WAIT_INPUT_ABORT", str(abort))
+
+    timer = threading.Timer(0.03, ready.touch)
+    timer.start()
+    try:
+        infer._wait_for_input_ready()
+    finally:
+        timer.cancel()
+    assert ready.is_file()
+
+    ready.unlink()
+    abort.touch()
+    with pytest.raises(SystemExit) as exc:
+        infer._wait_for_input_ready()
+    assert exc.value.code == 1
