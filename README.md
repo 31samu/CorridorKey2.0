@@ -49,6 +49,8 @@ Single 16-frame 720p run (1280x768 padded) on a 16 GB Apple M1 Pro with PyTorch 
 | `--mps_bf16`, no native | 40.52 s | 31.14 s | 1.95 s | 5.54 GiB |
 | `--mps_fp16`, no native | 35.63 s | 24.74 s | 1.55 s | 5.73 GiB |
 | `--mps_fp16`, async native `MPSGraph` | 29.40 s | 20.70 s | 1.29 s | 4.87 GiB |
+| `--mps_fp16` (`35af244`), no native | 19.33 s | 17.02 s | 1.06 s | 3.86 GiB |
+| `--mps_fp16` (`35af244`), async native `MPSGraph` | 15.94 s | 13.40 s | 0.84 s | 3.59 GiB |
 
 Against an FP32 reference on four clips (including vertical video and 4x linear gain HDR), `--mps_fp16` with native `MPSGraph` attention stayed closer to FP32 than `--mps_bf16` (peak alpha error 0.005 to 0.039 vs 0.021 to 0.204, with no NaN or Inf values). Results are from one M1 Pro; other Apple Silicon chips and CUDA were not measured.
 
