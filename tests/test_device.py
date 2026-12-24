@@ -86,7 +86,7 @@ def test_auto_cuda_profile_keeps_original_batches(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'memory_reserved', lambda dev: 2 * 2**30)
     cfg = InferenceConfig(auto_vram=True)
     apply_auto_vram(cfg, (2176, 3840), 302, 'cuda')
-    assert (cfg.hann_chunk, cfg.hann_stride, cfg.low_vram) == (8, 4, True)
+    assert (cfg.hann_chunk, cfg.hann_stride, cfg.low_vram) == (12, 6, True)
     assert cfg.low_vram_full_attn_query_chunk_tokens == 2048
     assert cfg.low_vram_swin_window_batch == 16
     assert cfg.low_vram_mlp_chunk_tokens == 65536
@@ -139,17 +139,17 @@ def test_mps_budget_accounts_for_driver_overhead(monkeypatch):
     assert device.memory_budget_gb('mps') == pytest.approx(3.8)
 
 
-@pytest.mark.parametrize('backend,auto,failure,expected', [
-    ('mps', True, RuntimeError('MPS backend out of memory (test)'), [80, 4, 2, 1]),
-    ('mps', True, torch.OutOfMemoryError('test'), [80, 4, 2, 1]),
-    ('mps', True, RuntimeError('writer failed'), [80]),
-    ('mps', False, RuntimeError('MPS backend out of memory'), [4]),
-    ('cuda', True, torch.OutOfMemoryError('test'), [80]),
+@pytest.mark.parametrize('backend,auto,count,failure,expected', [
+    ('mps', True, 9, RuntimeError('MPS backend out of memory (test)'), [80, 4, 2, 1]),
+    ('mps', True, 21, torch.OutOfMemoryError('test'), [80, 16, 12, 8, 6, 4, 2, 1]),
+    ('mps', True, 9, RuntimeError('writer failed'), [80]),
+    ('mps', False, 9, RuntimeError('MPS backend out of memory'), [4]),
+    ('cuda', True, 21, torch.OutOfMemoryError('test'), [80]),
 ])
-def test_auto_retry_limits(monkeypatch, tmp_path, backend, auto, failure, expected):
+def test_auto_retry_limits(monkeypatch, tmp_path, backend, auto, count, failure, expected):
     from corridorkey import runtime
     model = SimpleNamespace(_runtime_device=backend)
-    meta = dict(num_frames=9, shape_hw=(256, 512), frame_paths=[f'{i}.png' for i in range(9)])
+    meta = dict(num_frames=count, shape_hw=(256, 512), frame_paths=[f'{i}.png' for i in range(count)])
     monkeypatch.setattr(runtime, 'probe_frame_dir_meta', lambda *a, **kw: meta)
     monkeypatch.setattr(runtime, 'memory_budget_gb', lambda _: 10)
     monkeypatch.setattr(runtime, 'move_packed', Mock())
@@ -171,3 +171,13 @@ def test_auto_retry_limits(monkeypatch, tmp_path, backend, auto, failure, expect
                               hint_frame_index=4, hint_video_path=None, release_stages=True)
     assert attempts == expected
     assert runtime.empty_cache.call_count == len(expected) - 1
+
+
+@pytest.mark.parametrize('chunk,previous', [(6, 4), (12, 8), (16, 12), (32, 24), (64, 48)])
+def test_auto_intermediate_windows(chunk, previous):
+    from corridorkey import runtime
+    shape = (768, 1280)
+    peak = runtime.estimate_peak_vram_gb(0.98304, chunk, True)
+    threshold = peak * runtime._VRAM_MARGIN_SCALE + runtime._VRAM_MARGIN_GB
+    assert runtime.select_vram_profile(shape, 100, threshold)[:3] == (chunk, chunk // 2, True)
+    assert runtime.select_vram_profile(shape, 100, threshold - 0.001)[0] == previous

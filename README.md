@@ -341,7 +341,10 @@ from those combined hidden states.
 
 By default the window size is chosen automatically for each clip from the
 free memory on your GPU and the clip's resolution, using the largest window
-that fits (from `80/40` down to a single frame). The chosen values are printed at the start of the
+that fits. Auto considers 1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64 and 80 frames,
+with a half-window stride for multi-frame windows. The final window can overlap
+more to end on the last frame. Auto interpolates memory estimates
+between measured window sizes. The chosen values are printed at the start of the
 run and saved in the settings log.
 
 On Apple Silicon, Auto budgets 40% of Metal's recommended working set less

@@ -160,6 +160,8 @@ _VRAM_PEAK_GB = {
         (8.36, (3.25, 3.92, 5.28, 8.38, 20.78, 39.66, 64.65)),
     )),
 }
+# Intermediate Auto windows use interpolation between measured peaks.
+_AUTO_WINDOWS = (1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 80)
 _VRAM_MARGIN_SCALE = 1.1
 _VRAM_MARGIN_GB = 0.3
 
@@ -192,9 +194,9 @@ def select_vram_profile(shape_hw, num_frames: int, budget_gb: float):
     Falls back to a single-frame window when nothing is estimated to fit.
     """
     megapixels = shape_hw[0] * shape_hw[1] / 1e6
-    for chunk in reversed(_VRAM_PEAK_GB[True][0]):
+    for chunk in reversed(_AUTO_WINDOWS):
         for low_vram in (False, True):
-            if chunk not in _VRAM_PEAK_GB[low_vram][0]:
+            if chunk < _VRAM_PEAK_GB[low_vram][0][0]:
                 continue
             estimate = estimate_peak_vram_gb(megapixels, min(chunk, num_frames), low_vram)
             if estimate * _VRAM_MARGIN_SCALE + _VRAM_MARGIN_GB <= budget_gb:
@@ -1615,7 +1617,7 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
         _clear_mps_index_caches()
         empty_cache(device)
         retry = True
-        chunk = max(n for n in _VRAM_PEAK_GB[True][0] if n < effective)
+        chunk = max(n for n in _AUTO_WINDOWS if n < effective)
         cfg = replace(cfg, hann_chunk=chunk, hann_stride=max(1, chunk // 2),
                       low_vram=True, stage2_batch=1, low_vram_foundation_chunk=1,
                       low_vram_full_attn_query_chunk_tokens=128,
