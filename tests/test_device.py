@@ -69,7 +69,7 @@ def test_mps_budget_never_negative(monkeypatch):
 
 def test_auto_mps_profile_bounds_4k_batches(monkeypatch):
     from corridorkey.runtime import InferenceConfig, apply_auto_vram
-    monkeypatch.setattr(torch.mps, 'recommended_max_memory', lambda: 52 * 2**30)
+    monkeypatch.setattr(torch.mps, 'recommended_max_memory', lambda: 32 * 2**30)
     monkeypatch.setattr(torch.mps, 'driver_allocated_memory', lambda: 3 * 2**30)
     monkeypatch.setattr(torch.mps, 'current_allocated_memory', lambda: 2 * 2**30)
     cfg = InferenceConfig(auto_vram=True)
@@ -96,7 +96,7 @@ def test_auto_cuda_profile_keeps_original_batches(monkeypatch):
 def test_small_mps_auto_profile_bounds_foundations_and_spatial_attention(monkeypatch, native_attention):
     from corridorkey.runtime import InferenceConfig, apply_auto_vram
     monkeypatch.setattr('corridorkey.runtime.native_attention_available', lambda: native_attention)
-    monkeypatch.setattr(torch.mps, 'recommended_max_memory', lambda: 18 * 2**30)
+    monkeypatch.setattr(torch.mps, 'recommended_max_memory', lambda: 11 * 2**30)
     monkeypatch.setattr(torch.mps, 'driver_allocated_memory', lambda: 3 * 2**30)
     monkeypatch.setattr(torch.mps, 'current_allocated_memory', lambda: 2 * 2**30)
     cfg = InferenceConfig(auto_vram=True)
@@ -130,3 +130,44 @@ def test_nondivisible_area_resize_matches_cpu():
     actual = device.area_resize(x.to('mps'), (28,28)).cpu()
     assert actual.dtype == expected.dtype
     assert torch.equal(actual, expected)
+
+
+def test_mps_budget_accounts_for_driver_overhead(monkeypatch):
+    monkeypatch.setattr(torch.mps, 'recommended_max_memory', lambda: 12 * 2**30)
+    monkeypatch.setattr(torch.mps, 'driver_allocated_memory', lambda: 2 * 2**30)
+    monkeypatch.setattr(torch.mps, 'current_allocated_memory', lambda: 1 * 2**30)
+    assert device.memory_budget_gb('mps') == pytest.approx(3.8)
+
+
+@pytest.mark.parametrize('backend,auto,failure,expected', [
+    ('mps', True, RuntimeError('MPS backend out of memory (test)'), [80, 4, 2, 1]),
+    ('mps', True, torch.OutOfMemoryError('test'), [80, 4, 2, 1]),
+    ('mps', True, RuntimeError('writer failed'), [80]),
+    ('mps', False, RuntimeError('MPS backend out of memory'), [4]),
+    ('cuda', True, torch.OutOfMemoryError('test'), [80]),
+])
+def test_auto_retry_limits(monkeypatch, tmp_path, backend, auto, failure, expected):
+    from corridorkey import runtime
+    model = SimpleNamespace(_runtime_device=backend)
+    meta = dict(num_frames=9, shape_hw=(256, 512), frame_paths=[f'{i}.png' for i in range(9)])
+    monkeypatch.setattr(runtime, 'probe_frame_dir_meta', lambda *a, **kw: meta)
+    monkeypatch.setattr(runtime, 'memory_budget_gb', lambda _: 10)
+    monkeypatch.setattr(runtime, 'move_packed', Mock())
+    monkeypatch.setattr(runtime, 'empty_cache', Mock())
+    monkeypatch.setattr(runtime, '_clear_mps_index_caches', Mock())
+    attempts = []
+
+    def attempt(model, source, output, cfg, *args, **kwargs):
+        if attempts:
+            assert cfg.low_vram and cfg.hann_stride == max(1, cfg.hann_chunk // 2)
+            assert cfg.low_vram_foundation_chunk == cfg.stage2_batch == 1
+        attempts.append(cfg.hann_chunk)
+        raise failure
+
+    monkeypatch.setattr(runtime, '_run_clip', attempt)
+    cfg = runtime.InferenceConfig(auto_vram=auto, hann_chunk=4, temp_dir=tmp_path)
+    with pytest.raises(RuntimeError, match=str(failure).split(' (')[0]):
+        runtime.run_inference(model, tmp_path, tmp_path, cfg, None, initial_hint_path='hint.png',
+                              hint_frame_index=4, hint_video_path=None, release_stages=True)
+    assert attempts == expected
+    assert runtime.empty_cache.call_count == len(expected) - 1

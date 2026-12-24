@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import json
 import os
 import sys
@@ -201,7 +202,7 @@ def select_vram_profile(shape_hw, num_frames: int, budget_gb: float):
     return 1, 1, True, estimate
 
 
-def apply_auto_vram(cfg: InferenceConfig, shape_hw, num_frames: int, device="cuda") -> None:
+def apply_auto_vram(cfg: InferenceConfig, shape_hw, num_frames: int, device="cuda") -> float:
     budget_gb = memory_budget_gb(device)
     chunk, stride, low_vram, estimate = select_vram_profile(shape_hw, num_frames, budget_gb)
     cfg.hann_chunk, cfg.hann_stride, cfg.low_vram = chunk, stride, low_vram
@@ -230,10 +231,16 @@ def apply_auto_vram(cfg: InferenceConfig, shape_hw, num_frames: int, device="cud
                 current = getattr(cfg, name)
                 if current > 0:
                     setattr(cfg, name, min(current, limit))
+    _report_profile(cfg, shape_hw, device, budget_gb, estimate)
+    return budget_gb
+
+
+def _report_profile(cfg, shape_hw, device, budget_gb, estimate):
+    chunk, stride, low_vram = cfg.hann_chunk, cfg.hann_stride, cfg.low_vram
     estimate_label = "CUDA reference peak" if torch.device(device).type == "mps" else "estimated peak"
     print(f"  Auto VRAM: {budget_gb:.1f} GB available at {shape_hw[1]}x{shape_hw[0]} -> "
           f"hann_chunk={chunk}, hann_stride={stride}, low_vram={low_vram} "
-          f"({estimate_label} {estimate:.1f} GB)")
+          f"({estimate_label} {estimate:.1f} GB)", flush=True)
     if estimate * _VRAM_MARGIN_SCALE + _VRAM_MARGIN_GB > budget_gb:
         print("  [WARNING] Even a single-frame window may not fit this GPU at this "
               "resolution. Inference may run out of memory.")
@@ -1007,7 +1014,8 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                        cached_model_frames: list | None = None,
                        cached_batons: list | np.ndarray | None = None,
                        rvm_dim: int | None = None,
-                       window_offset: int = 0, total_windows: int | None = None):
+                       window_offset: int = 0, total_windows: int | None = None,
+                       allow_single_batch: bool = True):
     device = next(model.stage1.parameters()).device
     T_all = int(meta["num_frames"])
     H, W = meta["shape_hw"]
@@ -1082,7 +1090,7 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
         # Batch independent single-frame Stage 1 calls along B on MPS to amortize
         # Stage 1 weights (927 MB) and improve /64 GEMM efficiency with identical math.
         s1_single_batch = 1
-        if (chunk == 1 and stride == 1 and device.type == "mps"
+        if (allow_single_batch and chunk == 1 and stride == 1 and device.type == "mps"
                 and getattr(model, "_mps_optimized", False) and has_vfm_precomputed):
             if H * W <= 1920 * 1152:
                 s1_single_batch = 2
@@ -1579,12 +1587,52 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             linear_contrast_pivot=cfg.linear_contrast_pivot)
     T_all = int(meta["num_frames"])
     H, W = meta["shape_hw"]
-    if cfg.auto_vram:
-        apply_auto_vram(cfg, (H, W), T_all, device)
     passes = _hint_passes(meta, hint_frame_index, initial_hint_path, hint_video_path)
+    longest = max(hint_frame_index + 1, T_all - hint_frame_index)
+    auto_mps = cfg.auto_vram and device.type == "mps"
+    if cfg.auto_vram:
+        budget = apply_auto_vram(cfg, (H, W), T_all, device)
     if hint_frame_index:
         # Stage 2 must wait for chronological batons, even on streaming profiles.
         cfg = replace(cfg, low_vram=True)
+
+    retry = False
+    while True:
+        effective = min(longest, cfg.hann_chunk)
+        can_retry = auto_mps and effective > 1
+        try:
+            return _run_clip(model, input_path, output_dir, cfg, writer_cfg, meta, passes,
+                             reader_kind, reader_cls, initial_hint_path, hint_video_path,
+                             hint_frame_index, release_stages and not can_retry, retry)
+        except RuntimeError as error:
+            if not can_retry or not (isinstance(error, torch.OutOfMemoryError)
+                                     or "mps backend out of memory" in str(error).lower()):
+                raise
+        # The failed attempt has closed all writers and scratch files. Leave the
+        # exception scope before collecting cycles so its tensors can be freed.
+        gc.collect()
+        move_packed(model, "cpu")
+        _clear_mps_index_caches()
+        empty_cache(device)
+        retry = True
+        chunk = max(n for n in _VRAM_PEAK_GB[True][0] if n < effective)
+        cfg = replace(cfg, hann_chunk=chunk, hann_stride=max(1, chunk // 2),
+                      low_vram=True, stage2_batch=1, low_vram_foundation_chunk=1,
+                      low_vram_full_attn_query_chunk_tokens=128,
+                      low_vram_swin_window_batch=1, low_vram_mlp_chunk_tokens=4096)
+        print(f"  Retrying MPS Auto after memory exhaustion: {effective} -> {chunk} frames",
+              flush=True)
+        _report_profile(cfg, (H, W), device, budget, estimate_peak_vram_gb(H * W / 1e6, chunk, True))
+
+
+def _run_clip(model, input_path, output_dir, cfg, writer_cfg, meta, passes,
+              reader_kind, reader_cls, initial_hint_path, hint_video_path,
+              hint_frame_index, release_stages, retry):
+    device = model_device(model)
+    T_all = int(meta["num_frames"])
+    H, W = meta["shape_hw"]
+    is_dir = reader_kind == "frame_dir"
+    if hint_frame_index:
         longest = max(hint_frame_index + 1, T_all - hint_frame_index)
         if longest > cfg.hann_chunk and (not cfg.carry_hint or cfg.hann_stride >= cfg.hann_chunk):
             print("  [WARNING] The hint only guides the first window in each direction. "
@@ -1710,7 +1758,9 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
         if cfg.low_vram or rvm_feat_path is not None:
             foundation_chunk = max(1, int(cfg.low_vram_foundation_chunk))
             rvm_chunk = max(1, min(int(cfg.hann_chunk), 8))
-            if mps_opt:
+            if retry:
+                rvm_chunk = 1
+            elif mps_opt:
                 if H * W <= 1280 * 768:
                     foundation_chunk = max(foundation_chunk, 4)
                     rvm_chunk = max(rvm_chunk, min(T_all, 16))
@@ -1795,6 +1845,7 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             (T_all, model.stage1.d_16, H // 16, W // 16),
             model, input_path,
             reader_cls=reader_cls,
+            allow_single_batch=not retry,
             reader_kind=reader_kind, chunk=cfg.hann_chunk, stride=cfg.hann_stride,
             initial_hint=initial_hint,
             initial_hint_quality=cfg.hint_quality,

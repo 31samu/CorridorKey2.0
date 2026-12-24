@@ -342,7 +342,15 @@ from those combined hidden states.
 By default the window size is chosen automatically for each clip from the
 free memory on your GPU and the clip's resolution, using the largest window
 that fits (from `80/40` down to a single frame). The chosen values are printed at the start of the
-run and saved in the settings log. To set them yourself:
+run and saved in the settings log.
+
+On Apple Silicon, Auto budgets 40% of Metal's recommended working set less
+driver overhead. If PyTorch reports an MPS allocation failure during a
+multi-frame run, Auto restarts the clip with a smaller window and reduced
+batches, down to one frame. A one-frame window cannot carry a hint between
+frames. The settings file records the final attempt.
+
+To set the window yourself:
 
 ```
 --hann_chunk 80 --hann_stride 40

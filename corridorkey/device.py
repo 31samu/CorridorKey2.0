@@ -70,7 +70,7 @@ def memory_budget_gb(device) -> float:
     if device.type == "mps":
         # CUDA measurements understate some Metal intermediates. Keep headroom
         # within Metal's recommended working set, including resident weights.
-        return max(0.0, (0.25 * torch.mps.recommended_max_memory()
+        return max(0.0, (0.40 * torch.mps.recommended_max_memory()
                         - torch.mps.driver_allocated_memory()
                         + torch.mps.current_allocated_memory()) / 2**30)
     raise RuntimeError(f"Unsupported inference device: {device}")
