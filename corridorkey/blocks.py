@@ -333,30 +333,13 @@ class SwiGLU(nn.Module):
             h = F.silu(g) * u
         return self.w_down(h)
 
-    def forward(self, x: torch.Tensor,
-                active_idx: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         w_gu = getattr(self, '_w_gu', None)
         use_fused = (
             w_gu is not None and not self.training and not torch.is_grad_enabled()
             and self.dw is None and x.device.type == "mps"
             and w_gu.device == x.device and w_gu.dtype == x.dtype
         )
-        if (active_idx is not None and not self.training and not torch.is_grad_enabled()
-                and self.dw is None and x.device.type == "mps" and x.dtype == torch.float16):
-            from .mps_kernels import gather_rows_fp16, scatter_rows_fp16
-            shape = x.shape
-            c = shape[-1]
-            y = x.reshape(-1, c)
-            if active_idx.numel() == 0:
-                return torch.zeros_like(x)
-            if active_idx.numel() < int(y.shape[0] * 0.90):
-                sub = gather_rows_fp16(y, active_idx)
-                if sub is not None:
-                    sub_out = (self._fused_mps(sub, w_gu) if use_fused
-                               else self.w_down(F.silu(self.w_gate(sub)) * self.w_up(sub)))
-                    out = scatter_rows_fp16(sub_out, active_idx, y.shape[0])
-                    if out is not None:
-                        return out.reshape(shape)
         chunk_tokens = int(getattr(self, 'inference_chunk_tokens', 0) or 0)
         if (chunk_tokens > 0 and not self.training and self.dw is None
                 and x.numel() // x.shape[-1] > chunk_tokens):
@@ -1348,7 +1331,6 @@ class SwinAttention2D(nn.Module):
         shift: Tuple[int, int] = (0, 0),
         out_shift: Tuple[int, int] | None = None,
         out_hw: Tuple[int, int] | None = None,
-        alive_plan: dict | None = None,
     ) -> torch.Tensor:
         """x: (B, H, W, C). Returns (B, H, W, C).
 
@@ -1370,198 +1352,6 @@ class SwinAttention2D(nn.Module):
             x.device.type == "mps" and not self.training
             and not torch.is_grad_enabled() and x.dtype in (torch.float16, torch.bfloat16)
         )
-        osh, osw = out_shift if out_shift is not None else (sh, sw)
-        H_out, W_out = out_hw if out_hw is not None else (H, W)
-
-        # Alive-window sparse path: skip windows with zero active tokens (B==1 FP16).
-        if (alive_plan is not None and mps_fast and B == 1 and x.dtype == torch.float16
-                and attn_mask is None and region_ids is None):
-            n_alive = int(alive_plan["n_alive"])
-            if n_alive == 0:
-                return torch.zeros((1, H_out, W_out, C), device=x.device, dtype=x.dtype)
-            use_sparse_q = ("q_buckets" in alive_plan)
-            if use_sparse_q or n_alive * N < H_out * W_out:
-                from .mps_kernels import (
-                    gather_rows_fp16,
-                    gather_win_active_gate_fp16,
-                    pad_roll_fill_2d,
-                    pad_roll_partition_alive_2d_fp16,
-                    pad_roll_window_partition_2d,
-                    scatter_q_active_fp16,
-                    scatter_rows_fp16,
-                    sdpa_sparse_q_windows_fp16,
-                    split_kv,
-                    split_qkv,
-                    unpartition_alive_roll_crop_2d_fp16,
-                )
-                if use_sparse_q:
-                    idx_i32 = alive_plan["idx_i32"]
-                    slot_tok = alive_plan["act_slot_tok"]
-                    x_act = gather_rows_fp16(x_orig.reshape(H * W, C), idx_i32)
-                    toks_ok = False
-                    if x_act is not None:
-                        use_kv2 = (
-                            self.qkv_dw is None
-                            and bool(alive_plan.get("kv_pool2", False))
-                            and w % 2 == 0 and H % 2 == 0 and W % 2 == 0
-                            and sh % 2 == 0 and sw % 2 == 0
-                        )
-                        if self.qkv_dw is None:
-                            w_all = self.qkv.qkv.weight
-                            b_all = self.qkv.qkv.bias
-                            w_q, w_kv = w_all[:C], w_all[C:]
-                            b_q = b_all[:C] if b_all is not None else None
-                            b_kv = b_all[C:] if b_all is not None else None
-                            q_act = F.linear(x_act, w_q, b_q).reshape(-1, self.num_heads, self.head_dim)
-                            q = scatter_q_active_fp16(q_act, slot_tok, n_alive, N)
-                            if use_kv2:
-                                from .mps_kernels import pad_roll_partition_alive_pool2_2d_fp16
-                                toks = pad_roll_partition_alive_pool2_2d_fp16(
-                                    x_orig, alive_plan["alive_ids"], w, Hp, Wp, sh, sw)
-                            else:
-                                toks = pad_roll_partition_alive_2d_fp16(
-                                    x_orig, alive_plan["alive_ids"], w, Hp, Wp, sh, sw)
-                            if q is not None and toks is not None:
-                                kv_lin = F.linear(toks, w_kv, b_kv)
-                                kv_s = split_kv(kv_lin, self.num_heads, self.head_dim)
-                                if kv_s is not None:
-                                    k, v = kv_s
-                                    toks_ok = True
-                        else:
-                            dw_w = getattr(self.qkv_dw, '_w_packed', None)
-                            if (dw_w is not None and self.qkv_dw.kernel_size == 7
-                                    and self.qkv_dw.dw.bias is not None
-                                    and "q_src_idx" in alive_plan):
-                                from .mps_kernels import (
-                                    dw7x7_kv_alive_split_fp16,
-                                    dw7x7_q_active_to_win_fp16,
-                                )
-                                w_all = self.qkv.qkv.weight
-                                b_all = self.qkv.qkv.bias
-                                w_q, w_kv = w_all[:C], w_all[C:]
-                                b_q = b_all[:C] if b_all is not None else None
-                                b_kv = b_all[C:] if b_all is not None else None
-                                x_flat = x_orig.reshape(H * W, C)
-                                x_qs = gather_rows_fp16(x_flat, alive_plan["q_src_idx"])
-                                x_kvs = gather_rows_fp16(x_flat, alive_plan["kv_src_idx"])
-                                if x_qs is not None and x_kvs is not None:
-                                    q_src = F.linear(x_qs, w_q, b_q)
-                                    kv_src = F.linear(x_kvs, w_kv, b_kv)
-                                    q = dw7x7_q_active_to_win_fp16(
-                                        q_src, alive_plan["q_src_map"], b_q,
-                                        dw_w, self.qkv_dw.dw.bias,
-                                        slot_tok, alive_plan["act_ryx"],
-                                        Hp, Wp, n_alive, self.num_heads, N, self.head_dim)
-                                    kv_s = (dw7x7_kv_alive_split_fp16(
-                                        kv_src, alive_plan["kv_src_map"], b_kv,
-                                        dw_w, self.qkv_dw.dw.bias,
-                                        alive_plan["alive_ids"],
-                                        Hp, Wp, w, self.num_heads, self.head_dim)
-                                        if q is not None else None)
-                                    if q is not None and kv_s is not None:
-                                        k, v = kv_s
-                                        toks_ok = True
-                            if not toks_ok:
-                                y_lin = self.qkv.qkv(x_orig)
-                                if has_pad or sh or sw:
-                                    y_pr = pad_roll_fill_2d(y_lin, self.qkv.qkv.bias, Hp, Wp, sh, sw)
-                                    y = self.qkv_dw(y_pr) if y_pr is not None else None
-                                else:
-                                    y = self.qkv_dw(y_lin)
-                                y_alive = (pad_roll_partition_alive_2d_fp16(
-                                    y, alive_plan["alive_ids"], w, Hp, Wp, 0, 0)
-                                    if y is not None else None)
-                                fast_qkv = (split_qkv(y_alive, self.num_heads, self.head_dim)
-                                            if y_alive is not None else None)
-                                if fast_qkv is not None:
-                                    q, k, v = fast_qkv
-                                    toks_ok = True
-                    if toks_ok:
-                        if k.shape[2] == N:
-                            cos, sin = self.rope.get_cos_sin(w, w, device=x.device)
-                            q, k = _apply_qk_norm_rope(
-                                q, k,
-                                self.q_norm if self.qk_norm else None,
-                                self.k_norm if self.qk_norm else None,
-                                cos, sin,
-                            )
-                            bk_groups = None
-                        else:
-                            cos_q, sin_q = self.rope.get_cos_sin(w, w, device=x.device)
-                            cos_k, sin_k = self.rope.get_cos_sin(w // 2, w // 2, device=x.device)
-                            from .mps_kernels import rms_norm_rope
-                            if self.qk_norm:
-                                qf = rms_norm_rope(q, self.q_norm.weight, self.q_norm.eps, cos_q, sin_q)
-                                kf = rms_norm_rope(k, self.k_norm.weight, self.k_norm.eps, cos_k, sin_k)
-                                q = qf if qf is not None else apply_rotary(self.q_norm(q), cos_q, sin_q)
-                                k = kf if kf is not None else apply_rotary(self.k_norm(k), cos_k, sin_k)
-                            else:
-                                q = apply_rotary(q, cos_q, sin_q)
-                                k = apply_rotary(k, cos_k, sin_k)
-                            bk_groups = alive_plan.get("border_k_groups")
-                        attn = sdpa_sparse_q_windows_fp16(
-                            q, k, v,
-                            alive_plan["q_buckets"],
-                            alive_plan["border_groups"],
-                            _mps_sdpa,
-                            border_k_groups=bk_groups,
-                        )
-                        if attn is not None:
-                            gate_act = self.attn_gate.proj(x_act)
-                            out_act = gather_win_active_gate_fp16(attn, gate_act, slot_tok)
-                            if out_act is not None:
-                                proj_act = self.proj(out_act)
-                                out_full = scatter_rows_fp16(proj_act, idx_i32, H_out * W_out)
-                                if out_full is not None:
-                                    return out_full.reshape(1, H_out, W_out, C)
-                elif self.qkv_dw is None:
-                    toks = pad_roll_partition_alive_2d_fp16(
-                        x_orig, alive_plan["alive_ids"], w, Hp, Wp, sh, sw)
-                    if toks is not None:
-                        q, k, v = self.qkv(toks)
-                        gate_tokens = toks
-                        gate_logits = None
-                    else:
-                        toks = None
-                else:
-                    y_lin = self.qkv.qkv(x_orig)
-                    if has_pad or sh or sw:
-                        y_pr = pad_roll_fill_2d(y_lin, self.qkv.qkv.bias, Hp, Wp, sh, sw)
-                        if y_pr is not None:
-                            y = self.qkv_dw(y_pr)
-                        else:
-                            y = None
-                    else:
-                        y = self.qkv_dw(y_lin)
-                    y_alive = (pad_roll_partition_alive_2d_fp16(
-                        y, alive_plan["alive_ids"], w, Hp, Wp, 0, 0)
-                        if y is not None else None)
-                    fast_qkv = (split_qkv(y_alive, self.num_heads, self.head_dim)
-                                if y_alive is not None else None)
-                    g_part = pad_roll_window_partition_2d(
-                        self.attn_gate.proj(x_orig), w, sh, sw)
-                    if fast_qkv is not None and g_part is not None:
-                        q, k, v = fast_qkv
-                        gate_logits = g_part[0].index_select(0, alive_plan["alive_ids_l"])
-                        gate_tokens = None
-                        toks = y_alive
-                    else:
-                        toks = None
-                if (not use_sparse_q) and toks is not None:
-                    cos, sin = self.rope.get_cos_sin(w, w, device=x.device)
-                    q, k = _apply_qk_norm_rope(
-                        q, k,
-                        self.q_norm if self.qk_norm else None,
-                        self.k_norm if self.qk_norm else None,
-                        cos, sin,
-                    )
-                    attn = _sdpa_with_region_groups(q, k, v, *alive_plan["rg"])
-                    attn = self.attn_gate.forward_flat(gate_tokens, attn, precomputed_logits=gate_logits)
-                    attn = self.proj(attn)
-                    fast_out = unpartition_alive_roll_crop_2d_fp16(
-                        attn, alive_plan["win_slot"], w, H_out, W_out, Hp, Wp, osh, osw)
-                    if fast_out is not None:
-                        return fast_out
 
         gate_logits = None
         gate_map_2d = None
@@ -1719,7 +1509,6 @@ class SwinAttention2D(nn.Module):
                 gate_logits = gw.reshape(nW_total, N, self.num_heads)
         attn = self.attn_gate.forward_flat(gate_tokens, attn, precomputed_logits=gate_logits)
         attn = self.proj(attn)
-
         if mps_fast:
             from .mps_kernels import window_unpartition_roll_crop_2d
             fast_out = window_unpartition_roll_crop_2d(attn, w, H_out, W_out, Hp, Wp, B, osh, osw)
@@ -2016,6 +1805,12 @@ class SwinAttention3D(nn.Module):
                     gate_map_2d = self.attn_gate.proj(x2d)
                 else:
                     mps_fast_2d = False
+            if not mps_fast_2d and (sh or sw):
+                # The generic path expects its caller to pad and shift before attention.
+                padded = _pad_swin3d(x, pad_h, pad_w) if has_pad else x
+                shifted = _cyclic_shift_3d(padded, (0, -sh, -sw))
+                result = self(shifted, t_stride=t_stride, region_groups=region_groups)
+                return _cyclic_shift_3d(result, (0, sh, sw))[:, :, :H, :W, :].contiguous()
         if mps_fast_2d:
             cos, sin = self.rope.get_cos_sin(1, w, w, device=x.device, t_stride=t_stride)
             q, k = _apply_qk_norm_rope(
@@ -2608,7 +2403,7 @@ class CSwinAttention2D(nn.Module):
             nn.init.zeros_(self.proj.bias)
         self.rope = rope or RoPE2D(self.head_dim)
 
-    def forward(self, x: torch.Tensor, cswin_plan: dict | None = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x: (B, H, W, C). Returns (B, H, W, C)."""
         B, H, W, C = x.shape
         h_heads, w_heads, D = self.h_heads, self.w_heads, self.head_dim
@@ -2617,69 +2412,6 @@ class CSwinAttention2D(nn.Module):
             x.device.type == "mps" and not self.training
             and not torch.is_grad_enabled() and x.dtype in (torch.float16, torch.bfloat16)
         )
-        if (cswin_plan is not None and mps_fast and B == 1
-                and x.dtype == torch.float16 and self.qkv_dw is None):
-            idx_i32 = cswin_plan["idx_i32"]
-            n_ac = int(cswin_plan["n_ac"])
-            n_ar = int(cswin_plan["n_ar"])
-            if idx_i32.numel() == 0 or n_ac == 0 or n_ar == 0:
-                return torch.zeros_like(x)
-            from .mps_kernels import (
-                cswin_gather_active_gate_fp16,
-                cswin_scatter_q_active_fp16,
-                cswin_split_kv_alive_fp16,
-                gather_rows_fp16,
-                scatter_rows_fp16,
-            )
-            x_flat = x.reshape(H * W, C)
-            x_act = gather_rows_fp16(x_flat, idx_i32)
-            x_kv = gather_rows_fp16(x_flat, cswin_plan["kv_idx"]) if x_act is not None else None
-            if x_act is not None and x_kv is not None:
-                w_all = self.qkv.qkv.weight
-                b_all = self.qkv.qkv.bias
-                w_q, w_kv = w_all[:C], w_all[C:]
-                b_q = b_all[:C] if b_all is not None else None
-                b_kv = b_all[C:] if b_all is not None else None
-                # Bucket strip counts to multiples of 8 so MPSGraph SDPA reuses cached graphs.
-                n_ac_pad = min(W, ((n_ac + 7) // 8) * 8)
-                n_ar_pad = min(H, ((n_ar + 7) // 8) * 8)
-                q_act = F.linear(x_act, w_q, b_q)
-                kv_src = F.linear(x_kv, w_kv, b_kv)
-                q_pair = cswin_scatter_q_active_fp16(
-                    q_act, idx_i32, cswin_plan["col_slot"], cswin_plan["row_slot"],
-                    H, W, h_heads, w_heads, D, n_ac_pad, n_ar_pad)
-                kv_quad = (cswin_split_kv_alive_fp16(
-                    kv_src, cswin_plan["kv_map"], cswin_plan["alive_cols"], cswin_plan["alive_rows"],
-                    H, W, h_heads, w_heads, D, n_ac_pad, n_ar_pad)
-                    if q_pair is not None else None)
-                if q_pair is not None and kv_quad is not None:
-                    q_h, q_w = q_pair
-                    k_h, v_h, k_w, v_w = kv_quad
-                    cos_h, sin_h = self.rope.get_cos_sin(H, 1, device=x.device)
-                    cos_w, sin_w = self.rope.get_cos_sin(1, W, device=x.device)
-                    q_h, k_h = _apply_qk_norm_rope(
-                        q_h, k_h,
-                        self.q_norm if self.qk_norm else None,
-                        self.k_norm if self.qk_norm else None,
-                        cos_h, sin_h,
-                    )
-                    q_w, k_w = _apply_qk_norm_rope(
-                        q_w, k_w,
-                        self.q_norm if self.qk_norm else None,
-                        self.k_norm if self.qk_norm else None,
-                        cos_w, sin_w,
-                    )
-                    attn_h = _mps_sdpa(q_h, k_h, v_h)
-                    attn_w = _mps_sdpa(q_w, k_w, v_w)
-                    gate_act = self.attn_gate.proj(x_act)
-                    out_act = cswin_gather_active_gate_fp16(
-                        attn_h, attn_w, gate_act, idx_i32,
-                        cswin_plan["col_slot"], cswin_plan["row_slot"],
-                        H, W, h_heads, w_heads, D)
-                    if out_act is not None:
-                        out_full = scatter_rows_fp16(self.proj(out_act), idx_i32, H * W)
-                        if out_full is not None:
-                            return out_full.reshape(1, H, W, C)
         fast_split = None
         if mps_fast:
             from .mps_kernels import cswin_split_qkv_2d, cswin_unstrip_gate_2d
@@ -3281,123 +3013,12 @@ class FullSpatialAttention2D(nn.Module):
                 nn.init.zeros_(self.proj.bias)
         self.rope = rope or RoPE2D(self.head_dim)
 
-    def forward(self, x: torch.Tensor,
-                sparse_ctx: dict | None = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x: (B, T, H, W, C). Returns same shape."""
         B, T, H, W, C = x.shape
         N = H * W
         BT = B * T
-        pk = int(getattr(self, 'mps_kv_pool', 1) or 1)
         query_chunk = int(getattr(self, 'inference_query_chunk_tokens', 0) or 0)
-        if query_chunk > 0 and not self.training and x.device.type == 'mps':
-            max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
-            if max_elems > 0:
-                from .mps_attention import available as native_available
-                # MPSGraph SDPA is fused O(N) memory, so unchunked execution
-                # avoids query-slice clones and extra graph compilations at 4K.
-                # Keep query chunking when falling back to unfused PyTorch SDPA.
-                if native_available():
-                    query_chunk = 0
-        if (pk > 1 and x.device.type == "mps" and x.dtype == torch.float16
-                and not self.training and not torch.is_grad_enabled()
-                and self.qkv_dw is None and H >= 32 and W >= 32
-                and H % pk == 0 and W % pk == 0):
-            # Pre-pool x before KV linear (exact by linearity of avg_pool2d + F.linear)
-            # and apply centered RoPE2D(H/pk, W/pk) matching normalized [-1, 1] grid.
-            Hp, Wp = H // pk, W // pk
-            x_p = F.avg_pool2d(
-                x.reshape(BT, H, W, C).permute(0, 3, 1, 2), pk, pk
-            ).permute(0, 2, 3, 1).contiguous()
-            w_all = self.qkv.qkv.weight
-            b_all = self.qkv.qkv.bias
-            w_q, w_kv = w_all[:C], w_all[C:]
-            b_q = b_all[:C] if b_all is not None else None
-            b_kv = b_all[C:] if b_all is not None else None
-            kv = (F.linear(x_p.reshape(BT, Hp * Wp, C), w_kv, b_kv)
-                   .reshape(BT, Hp * Wp, 2, self.num_heads, self.head_dim)
-                   .permute(2, 0, 3, 1, 4).contiguous())
-            k_p, v_p = kv[0], kv[1]
-            cos_k, sin_k = self.rope.get_cos_sin(Hp, Wp, device=x.device)
-            from .mps_kernels import gather_rows_fp16, rms_norm_rope, scatter_rows_fp16
-            if self.qk_norm:
-                k_r = rms_norm_rope(k_p, self.k_norm.weight, self.k_norm.eps, cos_k, sin_k)
-                if k_r is None:
-                    k_r = apply_rotary(self.k_norm(k_p), cos_k, sin_k)
-            else:
-                k_r = apply_rotary(k_p, cos_k, sin_k)
-
-            def _run_pooled_sdpa_gated(q_in: torch.Tensor, gate_toks: torch.Tensor) -> torch.Tensor:
-                q_len = int(q_in.shape[2])
-                if query_chunk > 0 and q_len > query_chunk:
-                    from .mps_attention import prepare
-                    native_attn = prepare(q_in, k_r, v_p)
-                    out_q = q_in.new_empty((q_in.shape[0], self.num_heads, q_len, self.head_dim))
-                    for start in range(0, q_len, query_chunk):
-                        end = min(start + query_chunk, q_len)
-                        if native_attn is not None:
-                            a = native_attn(start, end)
-                        else:
-                            a = F.scaled_dot_product_attention(
-                                q_in[:, :, start:end], k_r, v_p,
-                                dropout_p=0.0, is_causal=False)
-                        a = self.attn_gate(gate_toks[:, start:end], a)
-                        out_q[:, :, start:end] = a
-                    return out_q.transpose(1, 2).reshape(q_in.shape[0], q_len, C)
-                a = _mps_sdpa(q_in, k_r, v_p)
-                return self.attn_gate.forward_flat(gate_toks, a)
-
-            idx = (sparse_ctx.get("idx")
-                   if (sparse_ctx is not None and sparse_ctx.get("attn_sparse") and BT == 1)
-                   else None)
-            tokens = x.reshape(BT, N, C)
-            if idx is not None and idx.numel() < int(N * 0.85):
-                if idx.numel() == 0:
-                    return torch.zeros_like(x)
-                x_act = gather_rows_fp16(tokens[0], idx)
-                if x_act is not None:
-                    k_act = int(idx.numel())
-                    q_lin = (F.linear(x_act, w_q, b_q)
-                              .reshape(1, k_act, self.num_heads, self.head_dim)
-                              .transpose(1, 2).contiguous())
-                    cos_q_all, sin_q_all = self.rope.get_cos_sin(H, W, device=x.device)
-                    idx_l = sparse_ctx["idx_l"]
-                    cos_q = cos_q_all.index_select(0, idx_l)
-                    sin_q = sin_q_all.index_select(0, idx_l)
-                    if self.qk_norm:
-                        q_r = rms_norm_rope(q_lin, self.q_norm.weight, self.q_norm.eps, cos_q, sin_q)
-                        if q_r is None:
-                            q_r = apply_rotary(self.q_norm(q_lin), cos_q, sin_q)
-                    else:
-                        q_r = apply_rotary(q_lin, cos_q, sin_q)
-                    if query_chunk > 0 and k_act > query_chunk:
-                        attn = _run_pooled_sdpa_gated(q_r, x_act.unsqueeze(0))[0]
-                    else:
-                        # Bucket Q length to multiples of 512 so MPSGraph SDPA reuses
-                        # cached executables across frames instead of recompiling.
-                        k_pad = min(N, ((k_act + 511) // 512) * 512)
-                        if k_pad > k_act:
-                            q_in = F.pad(q_r, (0, 0, 0, k_pad - k_act))
-                            attn = _mps_sdpa(q_in, k_r, v_p)[:, :, :k_act, :].contiguous()
-                        else:
-                            attn = _mps_sdpa(q_r, k_r, v_p)
-                        attn = self.attn_gate.forward_flat(x_act.unsqueeze(0), attn)[0]
-                    out_full = scatter_rows_fp16(self.proj(attn), idx, N)
-                    if out_full is not None:
-                        return out_full.reshape(B, T, H, W, C)
-
-            q_lin = (F.linear(tokens, w_q, b_q)
-                      .reshape(BT, N, self.num_heads, self.head_dim)
-                      .transpose(1, 2).contiguous())
-            cos_q, sin_q = self.rope.get_cos_sin(H, W, device=x.device)
-            if self.qk_norm:
-                q_r = rms_norm_rope(q_lin, self.q_norm.weight, self.q_norm.eps, cos_q, sin_q)
-                if q_r is None:
-                    q_r = apply_rotary(self.q_norm(q_lin), cos_q, sin_q)
-            else:
-                q_r = apply_rotary(q_lin, cos_q, sin_q)
-            attn = _run_pooled_sdpa_gated(q_r, tokens)
-            return self.proj(attn).reshape(B, T, H, W, C)
-
         if self.qkv_dw is not None:
             y = self.qkv_dw(self.qkv.qkv(x))
             fast = None
@@ -3423,6 +3044,15 @@ class FullSpatialAttention2D(nn.Module):
         )
 
         gate_tokens = x.reshape(BT, N, C)
+        if query_chunk > 0 and not self.training and x.device.type == 'mps':
+            max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
+            if max_elems > 0:
+                from .mps_attention import available as native_available
+                # MPSGraph SDPA is fused O(N) memory, so unchunked execution
+                # avoids query-slice clones and extra graph compilations at 4K.
+                # Keep query chunking when falling back to unfused PyTorch SDPA.
+                if native_available():
+                    query_chunk = 0
         native_attention = None
         if query_chunk > 0 and not self.training and N > query_chunk and x.device.type == 'mps':
             from .mps_attention import prepare
@@ -3476,12 +3106,11 @@ class FullSpatialBlock2D(nn.Module):
         self.norm2 = RMSNorm(dim)
         self.mlp = SwiGLU(dim, mult=mlp_mult, dw_kernel=mlp_dw_kernel)
 
-    def forward(self, x: torch.Tensor,
-                sparse_ctx: dict | None = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x: (B, H, W, C). Returns same shape."""
         shortcut = x
         x = self.norm1(x)
-        x = self.attn(x[:, None], sparse_ctx=sparse_ctx).squeeze(1)
+        x = self.attn(x[:, None]).squeeze(1)
         x = shortcut + x
 
         if self.local_mix is not None:
@@ -3489,10 +3118,7 @@ class FullSpatialBlock2D(nn.Module):
 
         shortcut = x
         x = self.norm2(x)
-        mlp_idx = (sparse_ctx.get("idx")
-                   if (sparse_ctx is not None and sparse_ctx.get("mlp_sparse"))
-                   else None)
-        x = self.mlp(x, active_idx=mlp_idx)
+        x = self.mlp(x)
         x = shortcut + x
         return x
 
@@ -3598,16 +3224,11 @@ class SwinBlock2D(nn.Module):
         self.norm2 = RMSNorm(dim)
         self.mlp = SwiGLU(dim, mult=mlp_mult, dw_kernel=mlp_dw_kernel)
 
-    def forward(self, x: torch.Tensor,
-                sparse_ctx: dict | None = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x: (B, H, W, C). Returns same shape."""
         sh, sw = self.shift_h, self.shift_w
         shortcut = x
         x = self.norm1(x)
-        win_plans = (sparse_ctx.get("win_plans")
-                     if (sparse_ctx is not None and sparse_ctx.get("attn_sparse"))
-                     else None)
-        alive_plan = win_plans.get((sh, sw)) if win_plans is not None else None
         if sh or sw:
             H, W = x.shape[1], x.shape[2]
             w = self.window_size
@@ -3618,8 +3239,7 @@ class SwinBlock2D(nn.Module):
             if (x.device.type == "mps" and not self.training
                     and not torch.is_grad_enabled()
                     and x.dtype in (torch.float16, torch.bfloat16)):
-                x = self.attn(x, region_groups=region_groups, shift=(sh, sw),
-                              alive_plan=alive_plan)
+                x = self.attn(x, region_groups=region_groups, shift=(sh, sw))
             else:
                 if Hp != H or Wp != W:
                     x = F.pad(x, (0, 0, 0, Wp - W, 0, Hp - H))
@@ -3628,7 +3248,7 @@ class SwinBlock2D(nn.Module):
                 x = _cyclic_shift_2d(x, (sh, sw))
                 x = x[:, :H, :W, :].contiguous()
         else:
-            x = self.attn(x, alive_plan=alive_plan)
+            x = self.attn(x)
         x = shortcut + x
 
         if self.local_mix is not None:
@@ -3636,10 +3256,7 @@ class SwinBlock2D(nn.Module):
 
         shortcut = x
         x = self.norm2(x)
-        mlp_idx = (sparse_ctx.get("idx")
-                   if (sparse_ctx is not None and sparse_ctx.get("mlp_sparse"))
-                   else None)
-        x = self.mlp(x, active_idx=mlp_idx)
+        x = self.mlp(x)
         x = shortcut + x
         return x
 
@@ -3702,23 +3319,16 @@ class CSwinBlock2D(nn.Module):
         self.norm2 = RMSNorm(dim)
         self.mlp = SwiGLU(dim, mult=mlp_mult, dw_kernel=mlp_dw_kernel)
 
-    def forward(self, x: torch.Tensor,
-                sparse_ctx: dict | None = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         shortcut = x
         x = self.norm1(x)
-        cswin_plan = (sparse_ctx.get("cswin_plan")
-                      if (sparse_ctx is not None and sparse_ctx.get("attn_sparse"))
-                      else None)
-        x = self.attn(x, cswin_plan=cswin_plan)
+        x = self.attn(x)
         x = shortcut + x
         if self.local_mix is not None:
             x = x + self.local_mix(x)
         shortcut = x
         x = self.norm2(x)
-        mlp_idx = (sparse_ctx.get("idx")
-                   if (sparse_ctx is not None and sparse_ctx.get("mlp_sparse"))
-                   else None)
-        x = self.mlp(x, active_idx=mlp_idx)
+        x = self.mlp(x)
         x = shortcut + x
         return x
 

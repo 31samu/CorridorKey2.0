@@ -444,25 +444,7 @@ def _prepare_mps_foundations(foundations, *, bf16: bool, fp16: bool = False):
         pack_module_weights(foundations, prepacked=prepacked)
 
 
-def _attach_stage2_aux_probe(stage1, stage2) -> None:
-    """Copy Stage 1's channel-0 aux_depatchify weight (256 KB) onto Stage 2 for sparse mask probing."""
-    aux = getattr(stage1, "aux_depatchify", None)
-    deconv = getattr(aux, "deconv", None)
-    if (deconv is None or getattr(aux, "fourier", None) is not None
-            or not isinstance(deconv, torch.nn.ConvTranspose2d)
-            or deconv.kernel_size != (16, 16) or deconv.stride != (8, 8)
-            or deconv.padding != (4, 4) or deconv.groups != 1
-            or deconv.out_channels < 1 or deconv.bias is None
-            or deconv.weight.dtype != torch.float16):
-        return
-    w0 = deconv.weight.detach()[:, 0, :, :].reshape(deconv.in_channels, 256).contiguous()
-    b0 = deconv.bias.detach()[0:1].float().contiguous()
-    stage2.register_buffer("_aux_alpha_w0", w0, persistent=False)
-    stage2.register_buffer("_aux_alpha_b0", b0, persistent=False)
-
-
-def _prepare_mps_stage(stage, *, bf16: bool, fp16: bool = False, prepacked=None,
-                       enable_kv_pool: bool = False):
+def _prepare_mps_stage(stage, *, bf16: bool, fp16: bool = False, prepacked=None):
     stage.requires_grad_(False)
     if fp16:
         saved_periods = [
@@ -475,12 +457,6 @@ def _prepare_mps_stage(stage, *, bf16: bool, fp16: bool = False, prepacked=None,
         for module, attr, buf in saved_periods:
             module.register_buffer(attr, buf.float(), persistent=False)
         _prepare_mps_stage_buffers(stage, fuse_swiglu=True)
-        if enable_kv_pool:
-            kv_pool = int(os.environ.get("CORRIDORKEY_MPS_KV_POOL", "2"))
-            if kv_pool > 1:
-                for module in stage.modules():
-                    if module.__class__.__name__ == "FullSpatialAttention2D":
-                        module.mps_kv_pool = kv_pool
         pack_module_weights(stage, prepacked=prepacked)
     elif bf16:
         _convert_linear_conv_bf16(stage)
@@ -545,26 +521,17 @@ def _collect_stage_stream_plan(stage1, stage2, *, fp16: bool, bf16: bool):
 
 
 def _prepare_mps_inference(model, *, bf16: bool, fp16: bool = False,
-                           fast_approx: bool = False,
                            prepare_stages: bool = True):
     _prepare_mps_foundations(model.foundations, bf16=bf16, fp16=fp16)
-    use_approx = bool(fp16 and fast_approx)
     if prepare_stages:
-        s1_kv = use_approx and (os.environ.get("CORRIDORKEY_MPS_S1_KV_POOL", "2") != "1")
-        _prepare_mps_stage(model.stage1, bf16=bf16, fp16=fp16, enable_kv_pool=s1_kv)
-        if use_approx:
-            _attach_stage2_aux_probe(model.stage1, model.stage2)
-        if hasattr(model.stage2, "mps_sparse_enabled"):
-            model.stage2.mps_sparse_enabled = use_approx
-        _prepare_mps_stage(model.stage2, bf16=bf16, fp16=fp16, enable_kv_pool=use_approx)
+        _prepare_mps_stage(model.stage1, bf16=bf16, fp16=fp16)
+        _prepare_mps_stage(model.stage2, bf16=bf16, fp16=fp16)
     if fp16:
         model._mps_stage_dtype = torch.float16
         model._mps_optimized = True
-        model._mps_fast_approx = use_approx
     elif bf16:
         model._mps_stage_dtype = None
         model._mps_optimized = True
-        model._mps_fast_approx = False
 
 
 def ensure_stages_ready(model) -> None:
@@ -581,23 +548,15 @@ def ensure_stages_ready(model) -> None:
         print("  Fast MPS reconstruction enabled", flush=True)
     elif fast_recon is False:
         print("  Unsupported output head, using standard reconstruction", flush=True)
-    if getattr(model, "_mps_fast_approx", False):
-        print("  Fast MPS approximate mode enabled (KV pooling + sparse Stage 2)", flush=True)
 
 
 def load_model(paths: RuntimePaths, device: str = "cuda", *,
                mps_fast_load=False, mps_bf16=False, mps_fp16=False,
-               mps_fast_approx=False,
                mps_fast_reconstruction=False, defer_stages=False) -> CorridorKeyV3:
     paths.validate()
     prepare_runtime_environment(paths)
     is_mps = torch.device(device).type == "mps"
-    env_fast_approx = (
-        os.environ.get("CORRIDORKEY_MPS_FAST_APPROX", "0").strip().lower()
-        in ("1", "true", "yes", "on")
-    )
-    mps_fast_approx = (bool(mps_fast_approx) or env_fast_approx) and is_mps
-    mps_fp16 = (bool(mps_fp16) or mps_fast_approx) and is_mps
+    mps_fp16 = bool(mps_fp16) and is_mps
     mps_bf16 = (bool(mps_bf16) or bool(mps_fast_reconstruction)) and not mps_fp16
     optimize = is_mps and (mps_fast_load or mps_bf16 or mps_fp16)
     checkpoint_init = optimize and (mps_bf16 or mps_fp16)
@@ -632,27 +591,12 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
         cfg["fp16_cradio"] = bool(mps_fp16)
 
     print(f"Loading CorridorKey v2 runtime weights: {paths.weights}", flush=True)
-    worker_cfg = {
-        "package_root": str(paths.package_root),
-        "use_moge": bool(cfg.get("use_moge", True)),
-        "use_cradio": bool(cfg.get("use_cradio", True)),
-        "cradio_repo": str(paths.cradio_dir),
-        "moge_checkpoint": str(paths.moge_checkpoint),
-        "rvm_variant": cfg.get("rvm_variant", "small"),
-        "rvm_ckpt": str(paths.rvm_ckpt),
-        "foundation_stats_path": str(paths.foundation_stats),
-    }
     if ckpt is None:
         cfg["defer_stages"] = True
         model = CorridorKeyV3(**cfg)
         model._runtime_device = torch.device(device)
-        model._foundation_worker_cfg = worker_cfg
         model.eval()
-        _prepare_mps_inference(model, bf16=mps_bf16, fp16=mps_fp16,
-                               fast_approx=mps_fast_approx, prepare_stages=False)
-        if mps_fp16 and defer_stages:
-            from .mps_pipeline import get_or_start_worker
-            get_or_start_worker(model)
+        _prepare_mps_inference(model, bf16=mps_bf16, fp16=mps_fp16, prepare_stages=False)
         missing_count = len(model.foundations.state_dict())
         want_fast_recon = bool(mps_fast_reconstruction or mps_fp16)
         future: Future = Future()
@@ -690,14 +634,8 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
                     f"missing={missing[:8]} unexpected={unexpected[:8]}")
             stage1.eval()
             stage2.eval()
-            s1_kv = mps_fast_approx and (os.environ.get("CORRIDORKEY_MPS_S1_KV_POOL", "2") != "1")
-            _prepare_mps_stage(stage1, bf16=mps_bf16, fp16=mps_fp16, prepacked=prepacked.get("stage1"),
-                               enable_kv_pool=s1_kv)
-            if mps_fast_approx:
-                _attach_stage2_aux_probe(stage1, stage2)
-            stage2.mps_sparse_enabled = bool(mps_fast_approx)
-            _prepare_mps_stage(stage2, bf16=mps_bf16, fp16=mps_fp16, prepacked=prepacked.get("stage2"),
-                               enable_kv_pool=mps_fast_approx)
+            _prepare_mps_stage(stage1, bf16=mps_bf16, fp16=mps_fp16, prepacked=prepacked.get("stage1"))
+            _prepare_mps_stage(stage2, bf16=mps_bf16, fp16=mps_fp16, prepacked=prepacked.get("stage2"))
             del prepacked
             fast_recon = None
             if want_fast_recon:
@@ -714,8 +652,6 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
                 print("  Fast MPS reconstruction enabled", flush=True)
             elif fast_recon is False:
                 print("  Unsupported output head, using standard reconstruction", flush=True)
-            if mps_fast_approx:
-                print("  Fast MPS approximate mode enabled (KV pooling + sparse Stage 2)", flush=True)
             return model
 
         def _load_stages_bg() -> None:
@@ -742,16 +678,13 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
     model.eval()
     del ckpt
     if optimize:
-        _prepare_mps_inference(model, bf16=mps_bf16, fp16=mps_fp16,
-                               fast_approx=mps_fast_approx)
+        _prepare_mps_inference(model, bf16=mps_bf16, fp16=mps_fp16)
         if mps_fast_reconstruction or mps_fp16:
             model.stage2.fast_reconstruction = _supports_patch_projection(model.stage2.depatchify)
             if model.stage2.fast_reconstruction:
                 print("  Fast MPS reconstruction enabled", flush=True)
             else:
                 print("  Unsupported output head, using standard reconstruction", flush=True)
-        if mps_fast_approx:
-            print("  Fast MPS approximate mode enabled (KV pooling + sparse Stage 2)", flush=True)
     return model
 
 
@@ -1814,41 +1747,119 @@ def _run_clip(model, input_path, output_dir, cfg, writer_cfg, meta, passes,
             load_initial_hint_frame(initial_hint_path, meta)
             if none_path(initial_hint_path) is not None else None
         )
+        _phase1_setup(model, stage1_on_gpu=not cfg.low_vram)
+        rvm_path = cfg.temp_dir / f"{clip_name}_rvm_feat.f16"
+        baton_path = cfg.temp_dir / f"{clip_name}_baton.f16"
+        foundation_prefix = cfg.temp_dir / f"{clip_name}_foundation"
+        for p in (
+            rvm_path, baton_path, Path(str(foundation_prefix) + "_cradio.f32"),
+            Path(str(foundation_prefix) + "_moge.f32"),
+        ):
+            safe_remove(p)
+        mps_opt = device.type == "mps" and bool(getattr(model, "_mps_optimized", False))
+        cached_model_frames = None
+        if cfg.low_vram and mps_opt and T_all * 3 * H * W * 2 <= 256 * 1024 * 1024:
+            cached_model_frames = [None] * T_all
+
+        rvm_dim = None
+        rvm_feat_path = None
+        if model.foundations.rvm is not None:
+            rvm_dim = model.foundations.rvm.embed_dim
+            rvm_feat_path = rvm_path
+        inputs = []
+        for timeline in passes:
+            part = meta
+            frames = cached_model_frames
+            prefix, motion = foundation_prefix, rvm_feat_path
+            if hint_frame_index:
+                paths = meta["frame_paths"][timeline]
+                part = dict(meta, frame_paths=paths, num_frames=len(paths))
+                frames = [None] * len(paths) if cached_model_frames is not None else None
+                if timeline.step == -1:
+                    scratch = Path(writer_cleanup.enter_context(
+                        tempfile.TemporaryDirectory(dir=cfg.temp_dir)))
+                    prefix = scratch / foundation_prefix.name
+                    motion = scratch / rvm_path.name if rvm_feat_path else None
+            inputs.append(_TemporalPass(timeline, part, frames, prefix, motion))
+        del frames
+        if cfg.low_vram or rvm_feat_path is not None:
+            foundation_chunk = max(1, int(cfg.low_vram_foundation_chunk))
+            rvm_chunk = max(1, min(int(cfg.hann_chunk), 8))
+            if retry:
+                rvm_chunk = 1
+            elif mps_opt:
+                if H * W <= 1280 * 768:
+                    foundation_chunk = max(foundation_chunk, 4)
+                    rvm_chunk = max(rvm_chunk, min(T_all, 16))
+                elif H * W <= 1920 * 1152:
+                    foundation_chunk = max(foundation_chunk, 2)
+                    rvm_chunk = max(rvm_chunk, min(T_all, 8))
+                else:
+                    rvm_chunk = max(rvm_chunk, min(T_all, 4))
+            vfm_c = (
+                int(model.foundations.cradio_dim)
+                + int(model.foundations.moge_dim)
+                + int(rvm_dim or 0)
+            )
+            in_mem_vfm = (
+                mps_opt
+                and getattr(model, "_mps_stage_dtype", None) == torch.float16
+                and T_all * vfm_c * (H // 64) * (W // 64) * 2 <= 128 * 1024 * 1024
+            )
+            for segment in inputs:
+                segment.features = precompute_features(
+                    model, input_path, segment.meta, reader_kind=reader_kind,
+                    rvm_path=segment.motion, rvm_chunk=rvm_chunk,
+                    foundation_prefix=segment.prefix if cfg.low_vram else None,
+                    foundation_chunk=foundation_chunk,
+                    cached_model_frames=segment.frames, in_memory=in_mem_vfm)
+        if cfg.low_vram:
+            _clear_foundation_caches(model.foundations)
+            if release_stages:
+                model.foundations = None
+            else:
+                move_packed(model.foundations, "cpu")
+            ensure_stages_ready(model)
+            configure_low_vram_inference(model, cfg)
+            move_packed(model.stage2, "cpu")
+            # Release foundation device buffers before uploading stage 1.
+            empty_cache(device)
+            move_packed(model.stage1, device)
+        else:
+            ensure_stages_ready(model)
+            move_packed(model.stage2, device)
+            model.stage2.eval()
+            empty_cache(device)
+
         stage2_batch = max(1, int(cfg.stage2_batch))
+
         stage_dtype = getattr(model, "_mps_stage_dtype", None) if device.type == "mps" else None
 
-        pending_cutout: list[torch.Tensor] = []
+        pending_cutout = None
 
         def flush_pending_cutout():
-            if pending_cutout:
-                gpu_buf = pending_cutout.pop()
-                writers["cutout"].write_many(gpu_buf.cpu().numpy())
+            nonlocal pending_cutout
+            if pending_cutout is not None:
+                writers["cutout"].write_many(pending_cutout.cpu().numpy())
+                pending_cutout = None
 
         def write_prediction_batches(items):
-            dev_s2 = next(model.stage2.parameters()).device
+            nonlocal pending_cutout
+            device = next(model.stage2.parameters()).device
             for offset in range(0, len(items), stage2_batch):
                 sub = items[offset:offset + stage2_batch]
-                if isinstance(sub[0][2], torch.Tensor) and sub[0][2].device == dev_s2:
-                    rgb_t = torch.stack([item[2] for item in sub], dim=0).unsqueeze(0)
-                else:
-                    rgb_t = torch.stack([item[2] for item in sub], dim=0)
-                    rgb_t = rgb_t.unsqueeze(0).to(dev_s2, non_blocking=dev_s2.type == "cuda")
-                if isinstance(sub[0][1], torch.Tensor) and sub[0][1].device == dev_s2:
-                    baton_t = torch.stack([item[1] for item in sub], dim=0).unsqueeze(0)
-                    baton_np = None
-                else:
-                    baton_np = np.stack([item[1] for item in sub], axis=0)
-                    baton_t = torch.from_numpy(baton_np).unsqueeze(0)
-                    baton_t = baton_t.to(dev_s2, non_blocking=dev_s2.type == "cuda")
+                rgb_t = torch.stack([item[2] for item in sub], dim=0)
+                rgb_t = rgb_t.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
+                baton_np = np.stack([item[1] for item in sub], axis=0)
+                baton_t = torch.from_numpy(baton_np).unsqueeze(0)
+                baton_t = baton_t.to(device, non_blocking=device.type == "cuda")
                 if stage_dtype == torch.float16:
-                    if rgb_t.dtype != torch.float16:
-                        rgb_t = rgb_t.half()
-                    if baton_t.dtype != torch.float16:
-                        baton_t = baton_t.half()
+                    rgb_t = rgb_t.half()
+                    baton_t = baton_t.half()
                     stage2_ctx = nullcontext()
                 else:
                     baton_t = baton_t.float()
-                    stage2_ctx = torch.autocast(dev_s2.type, dtype=torch.bfloat16)
+                    stage2_ctx = torch.autocast(device.type, dtype=torch.bfloat16)
                 with torch.inference_mode(), stage2_ctx:
                     logits = model.stage2(rgb_t, baton_t)
                     if isinstance(logits, tuple):
@@ -1859,7 +1870,8 @@ def _run_clip(model, input_path, output_dir, cfg, writer_cfg, meta, passes,
                         # Drain the previous frame's GPU->CPU readback only AFTER
                         # submitting this frame's Stage 2 + render work to Metal.
                         flush_pending_cutout()
-                        pending_cutout.append(fast_gpu)
+                        pending_cutout = fast_gpu
+                        del fast_gpu
                         del logits, baton_t, rgb_t, baton_np
                         continue
                 flush_pending_cutout()
@@ -1870,186 +1882,74 @@ def _run_clip(model, input_path, output_dir, cfg, writer_cfg, meta, passes,
                     writers[name].write_many(frames)
                 del logits, baton_t, rgb_t, baton_np, rendered
 
-        from .mps_pipeline import can_use_cpu_foundations_pipeline, run_pipelined_mps_clip
-        if can_use_cpu_foundations_pipeline(
-            model, cfg, meta, hint_frame_index=hint_frame_index, retry=retry
-        ):
-            if cfg.low_vram:
-                ensure_stages_ready(model)
-                configure_low_vram_inference(model, cfg)
-            run_pipelined_mps_clip(
-                model, input_path, meta,
-                reader_kind=reader_kind,
-                chunk=cfg.hann_chunk,
-                stride=cfg.hann_stride,
-                initial_hint=initial_hint,
-                initial_hint_quality=cfg.hint_quality,
-                full_hint_video_path=hint_video_path,
-                full_hint_quality=cfg.hint_quality,
-                carry_hint_from_aux=cfg.carry_hint,
-                carry_hint_quality=cfg.carry_hint_quality,
-                on_baton_frames=write_prediction_batches,
-                release_stages=release_stages,
-            )
-            flush_pending_cutout()
-            if release_stages:
-                worker = getattr(model, "_cpu_foundations_worker", None)
-                if worker is not None:
-                    worker.close()
-                    model._cpu_foundations_worker = None
-        else:
-            _phase1_setup(model, stage1_on_gpu=not cfg.low_vram)
-            rvm_path = cfg.temp_dir / f"{clip_name}_rvm_feat.f16"
-            baton_path = cfg.temp_dir / f"{clip_name}_baton.f16"
-            foundation_prefix = cfg.temp_dir / f"{clip_name}_foundation"
-            for p in (
-                rvm_path, baton_path, Path(str(foundation_prefix) + "_cradio.f32"),
-                Path(str(foundation_prefix) + "_moge.f32"),
-            ):
-                safe_remove(p)
-            mps_opt = device.type == "mps" and bool(getattr(model, "_mps_optimized", False))
-            cached_model_frames = None
-            if cfg.low_vram and mps_opt and T_all * 3 * H * W * 2 <= 256 * 1024 * 1024:
-                cached_model_frames = [None] * T_all
+        cached_batons = None
+        if (cfg.low_vram and mps_opt
+                and T_all * model.stage1.d_16 * (H // 16) * (W // 16) * 2 <= 256 * 1024 * 1024):
+            cached_batons = [None] * T_all
 
-            rvm_dim = None
-            rvm_feat_path = None
-            if model.foundations.rvm is not None:
-                rvm_dim = model.foundations.rvm.embed_dim
-                rvm_feat_path = rvm_path
-            inputs = []
-            for timeline in passes:
-                part = meta
-                frames = cached_model_frames
-                prefix, motion = foundation_prefix, rvm_feat_path
-                if hint_frame_index:
-                    paths = meta["frame_paths"][timeline]
-                    part = dict(meta, frame_paths=paths, num_frames=len(paths))
-                    frames = [None] * len(paths) if cached_model_frames is not None else None
-                    if timeline.step == -1:
-                        scratch = Path(writer_cleanup.enter_context(
-                            tempfile.TemporaryDirectory(dir=cfg.temp_dir)))
-                        prefix = scratch / foundation_prefix.name
-                        motion = scratch / rvm_path.name if rvm_feat_path else None
-                inputs.append(_TemporalPass(timeline, part, frames, prefix, motion))
-            del frames
-            if cfg.low_vram or rvm_feat_path is not None:
-                foundation_chunk = max(1, int(cfg.low_vram_foundation_chunk))
-                rvm_chunk = max(1, min(int(cfg.hann_chunk), 8))
-                if retry:
-                    rvm_chunk = 1
-                elif mps_opt:
-                    if H * W <= 1280 * 768:
-                        foundation_chunk = max(foundation_chunk, 4)
-                        rvm_chunk = max(rvm_chunk, min(T_all, 16))
-                    elif H * W <= 1920 * 1152:
-                        foundation_chunk = max(foundation_chunk, 2)
-                        rvm_chunk = max(rvm_chunk, min(T_all, 8))
-                    else:
-                        rvm_chunk = max(rvm_chunk, min(T_all, 4))
-                vfm_c = (
-                    int(model.foundations.cradio_dim)
-                    + int(model.foundations.moge_dim)
-                    + int(rvm_dim or 0)
-                )
-                in_mem_vfm = (
-                    mps_opt
-                    and getattr(model, "_mps_stage_dtype", None) == torch.float16
-                    and T_all * vfm_c * (H // 64) * (W // 64) * 2 <= 128 * 1024 * 1024
-                )
-                for segment in inputs:
-                    segment.features = precompute_features(
-                        model, input_path, segment.meta, reader_kind=reader_kind,
-                        rvm_path=segment.motion, rvm_chunk=rvm_chunk,
-                        foundation_prefix=segment.prefix if cfg.low_vram else None,
-                        foundation_chunk=foundation_chunk,
-                        cached_model_frames=segment.frames, in_memory=in_mem_vfm)
-            if cfg.low_vram:
-                _clear_foundation_caches(model.foundations)
-                if release_stages:
-                    model.foundations = None
-                else:
-                    move_packed(model.foundations, "cpu")
-                ensure_stages_ready(model)
-                configure_low_vram_inference(model, cfg)
-                move_packed(model.stage2, "cpu")
-                # Release foundation device buffers before uploading stage 1.
-                empty_cache(device)
-                move_packed(model.stage1, device)
-            else:
-                ensure_stages_ready(model)
-                move_packed(model.stage2, device)
-                model.stage2.eval()
-                empty_cache(device)
+        _run_temporal_passes(
+            inputs, cached_batons, cached_model_frames, baton_path,
+            (T_all, model.stage1.d_16, H // 16, W // 16),
+            model, input_path,
+            reader_cls=reader_cls,
+            allow_single_batch=not retry,
+            reader_kind=reader_kind, chunk=cfg.hann_chunk, stride=cfg.hann_stride,
+            initial_hint=initial_hint,
+            initial_hint_quality=cfg.hint_quality,
+            full_hint_video_path=hint_video_path,
+            full_hint_quality=cfg.hint_quality,
+            carry_hint_from_aux=cfg.carry_hint,
+            carry_hint_quality=cfg.carry_hint_quality,
+            on_baton_frames=None if cfg.low_vram else write_prediction_batches,
+            rvm_dim=rvm_dim)
 
-            cached_batons = None
-            if (cfg.low_vram and mps_opt
-                    and T_all * model.stage1.d_16 * (H // 16) * (W // 16) * 2 <= 256 * 1024 * 1024):
-                cached_batons = [None] * T_all
-
-            _run_temporal_passes(
-                inputs, cached_batons, cached_model_frames, baton_path,
-                (T_all, model.stage1.d_16, H // 16, W // 16),
-                model, input_path,
-                reader_cls=reader_cls,
-                allow_single_batch=not retry,
-                reader_kind=reader_kind, chunk=cfg.hann_chunk, stride=cfg.hann_stride,
-                initial_hint=initial_hint,
-                initial_hint_quality=cfg.hint_quality,
-                full_hint_video_path=hint_video_path,
-                full_hint_quality=cfg.hint_quality,
-                carry_hint_from_aux=cfg.carry_hint,
-                carry_hint_quality=cfg.carry_hint_quality,
-                on_baton_frames=None if cfg.low_vram else write_prediction_batches,
-                rvm_dim=rvm_dim)
-
-            if cfg.low_vram:
-                d_16 = model.stage1.d_16
-                _phase2_setup(model, release_stages=release_stages)
-                baton = None
-                if cached_batons is None:
-                    baton = np.memmap(
-                        baton_path, dtype=np.float16, mode="r",
-                        shape=(T_all, d_16, H // 16, W // 16))
-                use_cached = cached_model_frames is not None and all(f is not None for f in cached_model_frames)
-                reader = None
-                if not use_cached:
-                    reader = (reader_cls(input_path, meta, model_only=True) if is_dir
-                              else reader_cls(input_path, meta))
-                try:
-                    for t0 in range(0, T_all, stage2_batch):
-                        t1 = min(T_all, t0 + stage2_batch)
-                        if use_cached:
-                            items = [
-                                (t,
-                                 cached_batons[t] if cached_batons is not None else np.asarray(baton[t]).copy(),
-                                 cached_model_frames[t])
-                                for t in range(t0, t1)
-                            ]
-                            write_prediction_batches(items)
-                            for t in range(t0, t1):
-                                cached_model_frames[t] = None
-                                if cached_batons is not None:
-                                    cached_batons[t] = None
-                            del items
-                        else:
-                            model_chunk, _display_chunk, _review_chunk = reader.window(t0, t1)
-                            items = [
-                                (t,
-                                 cached_batons[t] if cached_batons is not None else np.asarray(baton[t]).copy(),
-                                 model_chunk[t - t0])
-                                for t in range(t0, t1)
-                            ]
-                            write_prediction_batches(items)
+        if cfg.low_vram:
+            d_16 = model.stage1.d_16
+            _phase2_setup(model, release_stages=release_stages)
+            baton = None
+            if cached_batons is None:
+                baton = np.memmap(
+                    baton_path, dtype=np.float16, mode="r",
+                    shape=(T_all, d_16, H // 16, W // 16))
+            use_cached = cached_model_frames is not None and all(f is not None for f in cached_model_frames)
+            reader = None
+            if not use_cached:
+                reader = (reader_cls(input_path, meta, model_only=True) if is_dir
+                          else reader_cls(input_path, meta))
+            try:
+                for t0 in range(0, T_all, stage2_batch):
+                    t1 = min(T_all, t0 + stage2_batch)
+                    if use_cached:
+                        items = [
+                            (t,
+                             cached_batons[t] if cached_batons is not None else np.asarray(baton[t]).copy(),
+                             cached_model_frames[t])
+                            for t in range(t0, t1)
+                        ]
+                        write_prediction_batches(items)
+                        for t in range(t0, t1):
+                            cached_model_frames[t] = None
                             if cached_batons is not None:
-                                for t in range(t0, t1):
-                                    cached_batons[t] = None
-                            del model_chunk, _display_chunk, _review_chunk, items
-                finally:
-                    if reader is not None:
-                        reader.close()
-                    _close_memmap(baton)
-                    del baton, cached_model_frames, cached_batons
+                                cached_batons[t] = None
+                        del items
+                    else:
+                        model_chunk, _display_chunk, _review_chunk = reader.window(t0, t1)
+                        items = [
+                            (t,
+                             cached_batons[t] if cached_batons is not None else np.asarray(baton[t]).copy(),
+                             model_chunk[t - t0])
+                            for t in range(t0, t1)
+                        ]
+                        write_prediction_batches(items)
+                        if cached_batons is not None:
+                            for t in range(t0, t1):
+                                cached_batons[t] = None
+                        del model_chunk, _display_chunk, _review_chunk, items
+            finally:
+                if reader is not None:
+                    reader.close()
+                _close_memmap(baton)
+                del baton, cached_model_frames, cached_batons
         flush_pending_cutout()
     finally:
         try:
