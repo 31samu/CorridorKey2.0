@@ -29,7 +29,7 @@ def _signed_pow(x, gamma):
     return np.sign(x) * np.power(np.abs(x), gamma)
 
 
-def linear_to_srgb(x):
+def linear_to_srgb(x, *, non_negative: bool = False):
     """Scene-linear RGB → sRGB (IEC 61966-2-1). Numpy or torch input.
 
     Uses standard IEC 61966-2-1 equations:
@@ -40,20 +40,22 @@ def linear_to_srgb(x):
     we clamp the power branch input to a minimum positive threshold.
     """
     if _is_tensor(x):
-        pos_x = x.clamp(min=0.0)
+        pos_x = x if non_negative else x.clamp(min=0.0)
         pos_pow = pos_x.clamp(min=0.0031308).pow(1.0 / 2.4)
         pos = torch.where(pos_x <= 0.0031308, pos_x * 12.92, 1.055 * pos_pow - 0.055)
-        
+        if non_negative and not torch.is_grad_enabled():
+            return pos
         neg_x = (-x).clamp(min=0.0)
         neg_pow = neg_x.clamp(min=0.0031308).pow(1.0 / 2.4)
         neg = -torch.where(neg_x <= 0.0031308, neg_x * 12.92, 1.055 * neg_pow - 0.055)
         return torch.where(x >= 0, pos, neg)
     
     t = torch.from_numpy(x)
-    pos_t = t.clamp(min=0.0)
+    pos_t = t if non_negative else t.clamp(min=0.0)
     pos_pow = pos_t.clamp(min=0.0031308).pow(1.0 / 2.4)
     pos = torch.where(pos_t <= 0.0031308, pos_t * 12.92, 1.055 * pos_pow - 0.055)
-    
+    if non_negative:
+        return pos.numpy()
     neg_t = (-t).clamp(min=0.0)
     neg_pow = neg_t.clamp(min=0.0031308).pow(1.0 / 2.4)
     neg = -torch.where(neg_t <= 0.0031308, neg_t * 12.92, 1.055 * neg_pow - 0.055)
@@ -61,7 +63,7 @@ def linear_to_srgb(x):
     return t.numpy()
 
 
-def srgb_to_linear(x):
+def srgb_to_linear(x, *, non_negative: bool = False):
     """sRGB → Scene-linear RGB (IEC 61966-2-1). Numpy or torch input.
 
     Uses standard IEC 61966-2-1 equations:
@@ -69,20 +71,22 @@ def srgb_to_linear(x):
     - x > 0.04045: ((x + 0.055) / 1.055)^2.4
     """
     if _is_tensor(x):
-        pos_x = x.clamp(min=0.0)
+        pos_x = x if non_negative else x.clamp(min=0.0)
         pos_pow = ((pos_x + 0.055) / 1.055).pow(2.4)
         pos = torch.where(pos_x <= 0.04045, pos_x / 12.92, pos_pow)
-        
+        if non_negative and not torch.is_grad_enabled():
+            return pos
         neg_x = (-x).clamp(min=0.0)
         neg_pow = ((neg_x + 0.055) / 1.055).pow(2.4)
         neg = -torch.where(neg_x <= 0.04045, neg_x / 12.92, neg_pow)
         return torch.where(x >= 0, pos, neg)
         
     t = torch.from_numpy(x)
-    pos_t = t.clamp(min=0.0)
+    pos_t = t if non_negative else t.clamp(min=0.0)
     pos_pow = ((pos_t + 0.055) / 1.055).pow(2.4)
     pos = torch.where(pos_t <= 0.04045, pos_t / 12.92, pos_pow)
-    
+    if non_negative:
+        return pos.numpy()
     neg_t = (-t).clamp(min=0.0)
     neg_pow = ((neg_t + 0.055) / 1.055).pow(2.4)
     neg = -torch.where(neg_t <= 0.04045, neg_t / 12.92, neg_pow)
@@ -130,12 +134,12 @@ def asinh_to_linear(y, knee=HDR_ASINH_KNEE, ref=HDR_ASINH_REF):
 
 def linear_to_vfm_sdr(x):
     """Tone-limited proxy for foundation models that expect SDR RGB [0, 1]."""
-    return np.clip(linear_to_srgb(np.maximum(x, 0.0)), 0.0, 1.0)
+    return np.clip(linear_to_srgb(np.maximum(x, 0.0), non_negative=True), 0.0, 1.0)
 
 
 def linear_to_vfm_sdr_torch(x):
     """Torch version of `linear_to_vfm_sdr`."""
-    return linear_to_srgb(x.clamp(min=0.0)).clamp(0.0, 1.0)
+    return linear_to_srgb(x.clamp(min=0.0), non_negative=True).clamp(0.0, 1.0)
 
 def premultiply(fg, alpha):
     """

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import glob
 import math
 import os
@@ -284,11 +285,11 @@ def _read_frame_dir_views(path: str, *, exr_linear: bool, need_display=True, nee
     raw = read_image_rgb(path)
     if exr_linear:
         linear = raw.astype(np.float32, copy=False)
-        display = (np.clip(cu.linear_to_srgb(np.maximum(linear, 0.0)), 0.0, 1.0)
+        display = (np.clip(cu.linear_to_srgb(np.maximum(linear, 0.0), non_negative=True), 0.0, 1.0)
                    if need_display else None)
     else:
         display = np.clip(raw.astype(np.float32, copy=False), 0.0, 1.0)
-        linear = cu.srgb_to_linear(display) if need_model else None
+        linear = cu.srgb_to_linear(display, non_negative=True) if need_model else None
     return display, linear
 
 
@@ -332,16 +333,58 @@ def probe_frame_dir_meta(frame_dir: str, *, num_frames: int,
     return meta
 
 
+@lru_cache(maxsize=8)
+def _u8_srgb_bf16_luts(gain: float, contrast: float, pivot: float):
+    """256-entry raw BF16 (uint16 bit-pattern) LUTs for uint8 sRGB frames."""
+    vals = np.arange(256, dtype=np.float32) / 255.0
+    review_u16 = torch.from_numpy(vals).to(torch.bfloat16).view(torch.uint16).numpy().copy()
+    linear = cu.srgb_to_linear(vals, non_negative=True)
+    adjusted = abs(gain - 1.0) > 1e-6 or abs(contrast - 1.0) > 1e-6
+    linear_model = gain * (pivot + contrast * (linear - pivot)) if adjusted else linear
+    if adjusted:
+        found_vals = cu.linear_to_vfm_sdr(linear_model)
+        found_u16 = torch.from_numpy(found_vals).to(torch.bfloat16).view(torch.uint16).numpy().copy()
+    else:
+        found_u16 = review_u16
+    asinh_vals = cu.linear_to_asinh(linear_model)
+    model_u16 = torch.from_numpy(asinh_vals).to(torch.bfloat16).view(torch.uint16).numpy().copy()
+    return review_u16, found_u16, model_u16
+
+
 def preprocess_video_frame_views(frame_bgr, meta: dict, *, need_model: bool):
     h_out, w_out = meta["shape_hw"]
     h_model, w_model = meta["model_native_hw"]
+    # Exact 256-entry LUT fast path for native uint8 video frames (avoids
+    # per-pixel float32 pow/asinh over millions of pixels per frame).
+    if (isinstance(frame_bgr, np.ndarray) and frame_bgr.dtype == np.uint8
+            and frame_bgr.ndim == 3 and frame_bgr.shape[2] == 3
+            and frame_bgr.shape[:2] == (h_model, w_model)):
+        rgb_u8 = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        rgb_u8, _ = center_pad_to_shape(rgb_u8, h_out, w_out)
+        gain = float(meta.get("linear_brightness", 1.0))
+        contrast = float(meta.get("linear_contrast", 1.0))
+        pivot = float(meta.get("linear_contrast_pivot", 0.18))
+        review_lut, found_lut, model_lut = _u8_srgb_bf16_luts(gain, contrast, pivot)
+        review_u16 = np.ascontiguousarray(review_lut[rgb_u8].transpose(2, 0, 1))
+        review = torch.from_numpy(review_u16).view(torch.bfloat16)
+        if found_lut is review_lut:
+            foundation = review
+        else:
+            found_u16 = np.ascontiguousarray(found_lut[rgb_u8].transpose(2, 0, 1))
+            foundation = torch.from_numpy(found_u16).view(torch.bfloat16)
+        if not need_model:
+            return None, foundation, review
+        model_u16 = np.ascontiguousarray(model_lut[rgb_u8].transpose(2, 0, 1))
+        model_t = torch.from_numpy(model_u16).view(torch.bfloat16)
+        return model_t, foundation, review
+
     frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
     frame = resize_hwc_lanczos(frame, (h_model, w_model))
     frame, _ = center_pad_to_shape(frame, h_out, w_out)
     review = torch.from_numpy(frame.transpose(2, 0, 1)).to(dtype=torch.bfloat16)
     if not need_model and not has_linear_adjust(meta):
         return None, review, review
-    linear = cu.srgb_to_linear(frame)
+    linear = cu.srgb_to_linear(frame, non_negative=True)
     linear_model = apply_linear_adjust(linear, meta)
     if has_linear_adjust(meta):
         foundation_np = cu.linear_to_vfm_sdr(linear_model)

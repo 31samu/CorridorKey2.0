@@ -545,3 +545,199 @@ def test_hann_stage1_single_frame_batch_hint_parity(tmp_path):
     assert ref_batches == [1, 1, 1]
     assert opt_batches == [2, 1]
     np.testing.assert_allclose(batched, ref, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("qkv_dw_kernel", [0, 7])
+@pytest.mark.parametrize("shift", [(0, 0), (8, 8), (8, 0), (0, 8)])
+def test_sparse_swin_2d_matches_dense_on_active_tokens(qkv_dw_kernel, shift):
+    import numpy as np
+    from corridorkey.stage2 import _build_alive_window_plan
+
+    torch.manual_seed(30)
+    H, W, C = 40, 56, 64
+    Hp = ((H + 15) // 16) * 16
+    Wp = ((W + 15) // 16) * 16
+    dev = torch.device("mps")
+    attn = blocks.SwinAttention2D(C, 4, 16, qkv_dw_kernel=qkv_dw_kernel).eval().to(dev).half()
+    with torch.no_grad():
+        nn.init.normal_(attn.proj.weight, std=0.05)
+        nn.init.normal_(attn.proj.bias, std=0.05)
+        if attn.qkv_dw is not None:
+            nn.init.normal_(attn.qkv_dw.dw.weight, std=0.1)
+            nn.init.normal_(attn.qkv_dw.dw.bias, std=0.05)
+            attn.qkv_dw._w_packed = (
+                attn.qkv_dw.dw.weight[:, 0].permute(1, 2, 0).reshape(49, 3 * C).contiguous()
+            )
+    x = torch.randn(1, H, W, C, device=dev, dtype=torch.float16)
+    act_np = np.zeros((H, W), dtype=np.bool_)
+    act_np[6:32, 10:42] = True
+    act_np[0:3, 0:3] = True
+    act_np[H - 2:H, W - 2:W] = True
+    idx_np = np.flatnonzero(act_np.reshape(-1)).astype(np.int64)
+    idx_i32 = torch.from_numpy(idx_np.astype(np.int32)).to(dev)
+    idx_l = idx_i32.long()
+    rg = (blocks._shifted_region_groups_2d_cached(H, W, Hp, Wp, 16, shift[0], shift[1])
+          if (shift[0] or shift[1])
+          else blocks._padded_region_groups_2d_cached(H, W, Hp, Wp, 16))
+    plan = _build_alive_window_plan(
+        act_np, H, W, 16, shift[0], shift[1], idx_np, idx_i32, dev,
+        build_dw7=(qkv_dw_kernel == 7),
+    )
+    with torch.inference_mode():
+        y_dense = attn(x, shift=shift, region_groups=rg)
+        y_sparse = attn(x, shift=shift, alive_plan=plan)
+    torch.testing.assert_close(
+        y_sparse.reshape(-1, C)[idx_l].float(),
+        y_dense.reshape(-1, C)[idx_l].float(),
+        atol=1e-2, rtol=1e-2,
+    )
+
+
+def test_sparse_cswin_2d_matches_dense_on_active_tokens():
+    import numpy as np
+
+    torch.manual_seed(31)
+    H, W, C = 32, 48, 64
+    dev = torch.device("mps")
+    cs = blocks.CSwinAttention2D(C, 4).eval().to(dev).half()
+    with torch.no_grad():
+        nn.init.normal_(cs.proj.weight, std=0.05)
+        nn.init.normal_(cs.proj.bias, std=0.05)
+    x = torch.randn(1, H, W, C, device=dev, dtype=torch.float16)
+    mask = np.zeros((H, W), dtype=np.bool_)
+    mask[6:24, 10:36] = True
+    idx_np = np.flatnonzero(mask.reshape(-1)).astype(np.int32)
+    col_any, row_any = mask.any(axis=0), mask.any(axis=1)
+    ac = np.flatnonzero(col_any).astype(np.int32)
+    ar = np.flatnonzero(row_any).astype(np.int32)
+    col_slot = np.full(W, -1, dtype=np.int32)
+    col_slot[ac] = np.arange(ac.size, dtype=np.int32)
+    row_slot = np.full(H, -1, dtype=np.int32)
+    row_slot[ar] = np.arange(ar.size, dtype=np.int32)
+    kv_idx = np.flatnonzero((col_any[None, :] | row_any[:, None]).reshape(-1)).astype(np.int32)
+    kv_map = np.full(H * W, -1, dtype=np.int32)
+    kv_map[kv_idx] = np.arange(kv_idx.size, dtype=np.int32)
+    plan = {
+        "idx_i32": torch.from_numpy(idx_np).to(dev),
+        "alive_cols": torch.from_numpy(ac).to(dev),
+        "alive_rows": torch.from_numpy(ar).to(dev),
+        "col_slot": torch.from_numpy(col_slot).to(dev),
+        "row_slot": torch.from_numpy(row_slot).to(dev),
+        "kv_idx": torch.from_numpy(kv_idx).to(dev),
+        "kv_map": torch.from_numpy(kv_map).to(dev),
+        "n_ac": int(ac.size),
+        "n_ar": int(ar.size),
+    }
+    with torch.inference_mode():
+        y_dense = cs(x)
+        y_sparse = cs(x, cswin_plan=plan)
+    idx_l = plan["idx_i32"].long()
+    torch.testing.assert_close(
+        y_sparse.reshape(-1, C)[idx_l].float(),
+        y_dense.reshape(-1, C)[idx_l].float(),
+        atol=1e-2, rtol=1e-2,
+    )
+
+
+def test_aux_alpha_minmax16_and_sparse_depatch_and_exr_render():
+    import numpy as np
+    from corridorkey.runtime import _render_cutout_exr_mps_fast, _render_predictions_exr_torch
+    from corridorkey.stage2 import _project_patches_sparse
+
+    torch.manual_seed(32)
+    dev = torch.device("mps")
+    rows, cols = 6, 8
+    # 1. aux_alpha_minmax16_fp16 vs ConvTranspose2d(k=16, s=8, p=4)
+    baton = torch.randn(1, 32, rows, cols, device=dev, dtype=torch.float16) * 0.25
+    deconv = nn.ConvTranspose2d(32, 1, 16, stride=8, padding=4).to(dev).half()
+    with torch.inference_mode():
+        ref_aux = F.conv_transpose2d(baton.float(), deconv.weight.float(), stride=8, padding=4)
+        ref_aux = ref_aux.half().float() + deconv.bias.half().float().view(1, 1, 1, 1)
+        ref_max = F.max_pool2d(ref_aux, 8, 8)[0, 0]
+        ref_min = -F.max_pool2d(-ref_aux, 8, 8)[0, 0]
+        w0 = deconv.weight[:, 0].flatten(1).contiguous()
+        patches = baton[0].permute(1, 2, 0).contiguous().reshape(rows * cols, 32) @ w0
+        got_max, got_min = mps_kernels.aux_alpha_minmax16_fp16(
+            patches, float(deconv.bias[0].item()), rows, cols)
+    torch.testing.assert_close(got_max.cpu(), ref_max.cpu(), atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(got_min.cpu(), ref_min.cpu(), atol=5e-3, rtol=5e-3)
+
+    # 2. _project_patches_sparse matches _project_patches on fully active grid
+    conv = nn.ConvTranspose2d(16, 4, 32, stride=16, padding=8).half().to(dev)
+    toks = torch.randn(1, rows, cols, 16, device=dev, dtype=torch.float16) * 0.25
+    all_idx = torch.arange(rows * cols, device=dev, dtype=torch.int32)
+    with torch.inference_mode():
+        full = _project_patches(toks, conv)
+        sparse = _project_patches_sparse(toks, conv, all_idx, all_idx)
+    assert sparse is not None and torch.equal(full.cpu(), sparse.cpu())
+
+    # 3. apply_sparse_replacements_fp16 matches PyTorch torch.where
+    out = torch.randn(1, 4, rows * 16, cols * 16, device=dev, dtype=torch.float16)
+    rgb = torch.randn(1, 3, rows * 16, cols * 16, device=dev, dtype=torch.float16)
+    flags_np = np.random.default_rng(0).integers(0, 3, size=(rows, cols), dtype=np.int32)
+    flags = torch.from_numpy(flags_np.reshape(-1)).to(dev)
+    ref_out = out.clone()
+    bg_m = F.interpolate(torch.from_numpy((flags_np == 1).astype(np.float32))[None, None].to(dev), size=(rows * 16, cols * 16), mode="nearest").bool()
+    fg_m = F.interpolate(torch.from_numpy((flags_np == 2).astype(np.float32))[None, None].to(dev), size=(rows * 16, cols * 16), mode="nearest").bool()
+    ref_out[:, 0:1] = torch.where(bg_m, torch.zeros_like(ref_out[:, 0:1]), ref_out[:, 0:1])
+    ref_out[:, 1:4] = torch.where(bg_m, rgb, ref_out[:, 1:4])
+    ref_out[:, 0:1] = torch.where(fg_m, torch.ones_like(ref_out[:, 0:1]), ref_out[:, 0:1])
+    ref_out[:, 1:4] = torch.where(fg_m, rgb, ref_out[:, 1:4])
+    with torch.inference_mode():
+        assert mps_kernels.apply_sparse_replacements_fp16(out, rgb, flags)
+    assert torch.equal(out.cpu(), ref_out.cpu())
+
+    # 4. render_cutout_exr_bgra_f32 matches _render_predictions_exr_torch
+    logits = (torch.randn(1, 4, 128, 128, device=dev, dtype=torch.float16) * 0.4).clamp(-1.2, 1.2)
+    meta = {
+        "shape_hw": (128, 128), "model_native_hw": (100, 120), "native_hw": (100, 120),
+        "output_hw": (100, 120), "pad": (4, 4, 14, 14), "despill_strength": 0.6,
+        "linear_brightness": 1.2, "linear_contrast": 1.1, "linear_contrast_pivot": 0.18,
+    }
+    checker = torch.zeros(3, 100, 120)
+    with torch.inference_mode():
+        ref_exr = _render_predictions_exr_torch(meta, {"cutout", "alpha"}, checker, logits)["cutout"]
+        fast_exr = _render_cutout_exr_mps_fast(meta, logits).cpu().numpy()
+    np.testing.assert_allclose(fast_exr, ref_exr, atol=1e-4, rtol=5e-4)
+
+
+def test_fusion_swiglu_and_u8_lut_and_non_negative_srgb():
+    import numpy as np
+    from corridorkey import color_utils as cu
+    from corridorkey.runtime import _prepare_mps_stage_buffers
+    from corridorkey.video_io import preprocess_video_frame_views
+
+    torch.manual_seed(33)
+    dev = torch.device("mps")
+    # 1. FusionLinSwiglu fused _w_gu matches unfused (w_gate.numel >= 500_000)
+    fuse = blocks.FusionLinSwiglu(512, 256, 512).eval().half()
+    with torch.no_grad():
+        nn.init.normal_(fuse.w_down.weight, std=0.05)
+        nn.init.normal_(fuse.w_down.bias, std=0.05)
+    x = torch.randn(2, 12, 512 + 256, device=dev, dtype=torch.float16)
+    with torch.inference_mode():
+        ref_f = fuse.to(dev)(x)
+    fuse.cpu()
+    _prepare_mps_stage_buffers(fuse, fuse_swiglu=True)
+    assert hasattr(fuse, "_w_gu")
+    with torch.inference_mode():
+        got_f = fuse.to(dev)(x)
+    torch.testing.assert_close(got_f.float(), ref_f.float(), atol=5e-3, rtol=5e-3)
+
+    # 2. uint8 LUT in preprocess_video_frame_views matches float32 path bit-for-bit
+    bgr = np.random.default_rng(1).integers(0, 256, size=(64, 80, 3), dtype=np.uint8)
+    meta = {
+        "shape_hw": (64, 80), "model_native_hw": (64, 80), "native_hw": (64, 80),
+        "pad": (0, 0, 0, 0),
+        "linear_brightness": 1.15, "linear_contrast": 1.08, "linear_contrast_pivot": 0.18,
+    }
+    m_u8, d_u8, r_u8 = preprocess_video_frame_views(bgr, meta, need_model=True)
+    m_f32, d_f32, r_f32 = preprocess_video_frame_views(bgr.astype(np.float32), meta, need_model=True)
+    assert torch.equal(m_u8, m_f32) and torch.equal(d_u8, d_f32) and torch.equal(r_u8, r_f32)
+
+    # 3. non_negative=True fast path in color_utils matches standard path on >= 0 inputs
+    t = torch.linspace(0.0, 4.0, 256)
+    with torch.inference_mode():
+        assert torch.equal(cu.linear_to_srgb(t, non_negative=True), cu.linear_to_srgb(t))
+        assert torch.equal(cu.srgb_to_linear(t, non_negative=True), cu.srgb_to_linear(t))
+
