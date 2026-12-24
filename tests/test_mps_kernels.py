@@ -741,3 +741,127 @@ def test_fusion_swiglu_and_u8_lut_and_non_negative_srgb():
         assert torch.equal(cu.linear_to_srgb(t, non_negative=True), cu.linear_to_srgb(t))
         assert torch.equal(cu.srgb_to_linear(t, non_negative=True), cu.srgb_to_linear(t))
 
+
+def test_full_spatial_kv_pool_respects_query_chunk_without_native_attention(monkeypatch):
+    monkeypatch.setenv("CORRIDORKEY_MPS_NATIVE_ATTENTION", "0")
+    torch.manual_seed(34)
+    attn = blocks.FullSpatialAttention2D(32, 4).eval().to("mps", dtype=torch.float16)
+    with torch.no_grad():
+        nn.init.normal_(attn.proj.weight, std=0.05)
+        nn.init.normal_(attn.proj.bias, std=0.05)
+    attn.mps_kv_pool = 2
+    attn.inference_max_attn_elems = 10_000_000
+    x = torch.randn(1, 1, 32, 32, 32, device="mps", dtype=torch.float16)
+
+    seen_dense = []
+    seen_sparse = []
+    orig_sdpa = F.scaled_dot_product_attention
+
+    def record(bucket):
+        def _wrapped(q, k, v, *args, **kwargs):
+            bucket.append(int(q.shape[2]))
+            return orig_sdpa(q, k, v, *args, **kwargs)
+        return _wrapped
+
+    with torch.inference_mode():
+        attn.inference_query_chunk_tokens = 0
+        ref_dense = attn(x)
+        idx = torch.arange(0, 300, device="mps", dtype=torch.int32)
+        sctx = {"idx": idx, "idx_l": idx.long(), "attn_sparse": True}
+        ref_sparse = attn(x, sparse_ctx=sctx)
+
+        attn.inference_query_chunk_tokens = 128
+        monkeypatch.setattr(F, "scaled_dot_product_attention", record(seen_dense))
+        got_dense = attn(x)
+        monkeypatch.setattr(F, "scaled_dot_product_attention", record(seen_sparse))
+        got_sparse = attn(x, sparse_ctx=sctx)
+
+    assert seen_dense == [128] * 8
+    assert seen_sparse == [128, 128, 44]
+    torch.testing.assert_close(got_dense.float(), ref_dense.float(), atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(got_sparse.float(), ref_sparse.float(), atol=5e-3, rtol=5e-3)
+
+
+def test_pipelined_mps_producer_exits_on_frame0_failure(monkeypatch):
+    import threading
+    from corridorkey import mps_pipeline
+
+    class DummyWorker:
+        def begin_clip(self):
+            return 1
+        def set_rvm_state(self, state):
+            pass
+        def submit(self, *args, **kwargs):
+            pass
+
+    class FailingFoundations(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = nn.Parameter(torch.zeros(1))
+        def forward(self, **kwargs):
+            raise RuntimeError("simulated frame0 OOM")
+
+    class DummyStage(nn.Module):
+        cradio_dim = 0
+        rvm_dim = 0
+        def __init__(self):
+            super().__init__()
+            self.p = nn.Parameter(torch.zeros(1))
+
+    model = nn.Module()
+    model.foundations = FailingFoundations().to("mps")
+    model.stage1 = DummyStage().to("mps")
+    model.stage2 = DummyStage().to("mps")
+
+    def fake_reader(source, meta, chunk_size=2, need_model=True):
+        h, w = meta["shape_hw"]
+        for t0 in range(0, meta["num_frames"], chunk_size):
+            tc = min(chunk_size, meta["num_frames"] - t0)
+            mod = torch.zeros(tc, 3, h, w, dtype=torch.bfloat16)
+            disp = torch.zeros(tc, 3, h, w, dtype=torch.bfloat16)
+            yield t0, mod, disp
+
+    monkeypatch.setattr(mps_pipeline, "get_or_start_worker", lambda m: DummyWorker())
+    monkeypatch.setattr("corridorkey.video_io.iter_video_frame_chunks", fake_reader)
+    monkeypatch.setattr("corridorkey.runtime.ensure_stages_ready", lambda m: None)
+    monkeypatch.setattr("corridorkey.fast_load.move_packed", lambda m, d: None)
+
+    before_threads = {t.ident for t in threading.enumerate()}
+    meta = {"num_frames": 6, "shape_hw": (64, 64)}
+    with pytest.raises(RuntimeError, match="simulated frame0 OOM"):
+        mps_pipeline.run_pipelined_mps_clip(
+            model, "unused.mp4", meta,
+            reader_kind="video", chunk=1, stride=1,
+            initial_hint=None, initial_hint_quality=0.95,
+            full_hint_video_path=None, full_hint_quality=0.95,
+            carry_hint_from_aux=False, carry_hint_quality=0.95,
+            on_baton_frames=lambda items: None,
+        )
+    after_threads = {t.ident for t in threading.enumerate() if t.is_alive()}
+    assert after_threads.issubset(before_threads)
+
+
+def test_preprocess_video_frame_lanczos_negative_edge_matches_signed_srgb():
+    import numpy as np
+    from corridorkey import color_utils as cu
+    from corridorkey.video_io import center_pad_to_shape, preprocess_video_frame_views, resize_hwc_lanczos
+
+    # Sharp black-to-white step edge causes negative Lanczos4 undershoot when resized.
+    bgr = np.zeros((64, 64, 3), dtype=np.uint8)
+    bgr[:, 32:, :] = 255
+    meta = {
+        "shape_hw": (64, 64), "model_native_hw": (48, 48), "native_hw": (64, 64),
+        "pad": (8, 8, 8, 8),
+        "linear_brightness": 1.0, "linear_contrast": 1.0, "linear_contrast_pivot": 0.18,
+    }
+    resized = resize_hwc_lanczos(bgr[..., ::-1].astype(np.float32) / 255.0, (48, 48))
+    assert float(resized.min()) < -0.04, "Expected negative Lanczos undershoot below -0.04"
+    padded, _ = center_pad_to_shape(resized, 64, 64)
+    expected_model = torch.from_numpy(
+        cu.linear_to_asinh(cu.srgb_to_linear(padded)).transpose(2, 0, 1)
+    ).to(dtype=torch.bfloat16)
+
+    got_model, _, _ = preprocess_video_frame_views(bgr, meta, need_model=True)
+    assert torch.equal(got_model, expected_model)
+
+

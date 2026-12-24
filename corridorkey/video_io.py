@@ -384,7 +384,7 @@ def preprocess_video_frame_views(frame_bgr, meta: dict, *, need_model: bool):
     review = torch.from_numpy(frame.transpose(2, 0, 1)).to(dtype=torch.bfloat16)
     if not need_model and not has_linear_adjust(meta):
         return None, review, review
-    linear = cu.srgb_to_linear(frame, non_negative=True)
+    linear = cu.srgb_to_linear(frame)
     linear_model = apply_linear_adjust(linear, meta)
     if has_linear_adjust(meta):
         foundation_np = cu.linear_to_vfm_sdr(linear_model)

@@ -532,7 +532,12 @@ def run_pipelined_mps_clip(
                     if use_gpu_f0 and t_abs == 0:
                         rad_np, mog_np, rvm_np = _resize_foundation_batch_cpu(
                             disp_c[j:j + 1], H, W, need_cradio=need_cradio, need_rvm=need_rvm)
-                        f0_queue.put((rad_np, mog_np, rvm_np))
+                        while not stop_event.is_set():
+                            try:
+                                f0_queue.put((rad_np, mog_np, rvm_np), timeout=0.05)
+                                break
+                            except queue.Full:
+                                continue
                         continue
                     if buf_t0 is None:
                         buf_t0 = t_abs
@@ -544,7 +549,9 @@ def run_pipelined_mps_clip(
                         while not f0_state_ready.wait(timeout=0.05):
                             if stop_event.is_set():
                                 return
-                        inflight_sem.acquire()
+                        while not inflight_sem.acquire(timeout=0.05):
+                            if stop_event.is_set():
+                                return
                         if stop_event.is_set():
                             return
                         worker.submit(clip_id, buf_t0, rad_np, mog_np, rvm_np)
@@ -558,7 +565,9 @@ def run_pipelined_mps_clip(
                 while not f0_state_ready.wait(timeout=0.05):
                     if stop_event.is_set():
                         return
-                inflight_sem.acquire()
+                while not inflight_sem.acquire(timeout=0.05):
+                    if stop_event.is_set():
+                        return
                 if not stop_event.is_set():
                     worker.submit(clip_id, buf_t0, rad_np, mog_np, rvm_np)
         except BaseException as exc:
@@ -568,90 +577,92 @@ def run_pipelined_mps_clip(
             except queue.Full:
                 pass
 
-    prod_thread = threading.Thread(target=_producer, daemon=True)
-    prod_thread.start()
-
-    # Receive foundation features into an ordered per-frame cache as needed by windows.
     feat_cache: dict[int, tuple[np.ndarray, np.ndarray | None, np.ndarray | None]] = {}
     next_recv_t = 0
-
-    if use_gpu_f0:
-        move_packed(model.foundations, device)
-        model.foundations.eval()
-        f0_item = f0_queue.get(timeout=120.0)
-        if prod_error:
-            raise prod_error[0]
-        rad_np, mog_np, rvm_np = f0_item
-        rgb_radio = torch.from_numpy(rad_np).to(device=device, dtype=torch.float16) if rad_np is not None else None
-        rgb_moge = torch.from_numpy(mog_np).to(device=device, dtype=torch.float16) if mog_np is not None else None
-        rgb_rvm = (
-            torch.from_numpy(rvm_np).to(device=device, dtype=torch.float16).unsqueeze(0)
-            if rvm_np is not None else None
-        )
-        ff0 = model.foundations(
-            rgb_cradio=rgb_radio, rgb_moge=rgb_moge, rgb_rvm=rgb_rvm, rvm_state=None,
-        )
-        worker.set_rvm_state(ff0.get("rvm_state"))
-        f0_state_ready.set()
-        feat_cache[0] = (
-            ff0["moge"][0].half().cpu().numpy(),
-            ff0["cradio"][0].half().cpu().numpy() if "cradio" in ff0 else None,
-            ff0["rvm"][0].half().cpu().numpy() if "rvm" in ff0 else None,
-        )
-        next_recv_t = 1
-        del ff0, rgb_radio, rgb_moge, rgb_rvm
-        if release_stages:
-            model.foundations = None
-            empty_cache(device)
-
-    # Upload Stage 1 and Stage 2 (~1.76 GB FP16) so Stage 2 runs right after Stage 1.
-    ensure_stages_ready(model)
-    if release_stages and model.foundations is not None:
-        model.foundations = None
-    elif (not use_gpu_f0) and model.foundations is not None:
-        move_packed(model.foundations, "cpu")
-    move_packed(model.stage1, device)
-    move_packed(model.stage2, device)
-    model.stage1.eval()
-    model.stage2.eval()
-    empty_cache(device)
-
-    def ensure_features_until(t_end: int) -> None:
-        nonlocal next_recv_t
-        while next_recv_t < t_end:
-            if prod_error:
-                raise prod_error[0]
-            t0_r, mog_np, rad_np, rvm_np = worker.recv(clip_id)
-            inflight_sem.release()
-            tc_r = mog_np.shape[0]
-            for j in range(tc_r):
-                feat_cache[t0_r + j] = (
-                    mog_np[j],
-                    rad_np[j] if rad_np is not None else None,
-                    rvm_np[j] if rvm_np is not None else None,
-                )
-            next_recv_t = max(next_recv_t, t0_r + tc_r)
-
-    starts = window_starts(T_all, chunk, stride)
-    overlap = max(0, chunk - stride)
-    hint_reader = make_hint_reader(full_hint_video_path, meta)
+    hint_reader = None
     live_acc: dict[int, np.ndarray] = {}
     live_w: dict[int, float] = {}
     carry_cache: dict[int, torch.Tensor] = {}
+    main_exc: BaseException | None = None
 
-    def flush_before(t_limit: int) -> None:
-        ready = []
-        for k in sorted(k for k in live_acc if k < t_limit):
-            frame = (live_acc.pop(k) / max(live_w.pop(k), 1e-6)).astype(np.float16)
-            with model_lock:
-                mod_f = model_frames.pop(k)
-            ready.append((k, frame, mod_f))
-        if ready:
-            on_baton_frames(ready)
-
-    print(f"    Pipelined MPS (CPU-AMX foundations + GPU S1/S2): "
-          f"T={T_all}, chunk={chunk}, stride={stride}, windows={len(starts)}", flush=True)
+    prod_thread = threading.Thread(target=_producer, daemon=True)
+    prod_thread.start()
     try:
+        if use_gpu_f0:
+            move_packed(model.foundations, device)
+            model.foundations.eval()
+            f0_item = f0_queue.get(timeout=120.0)
+            if prod_error:
+                raise prod_error[0]
+            if f0_item is None:
+                raise RuntimeError("Producer exited before yielding frame 0")
+            rad_np, mog_np, rvm_np = f0_item
+            rgb_radio = torch.from_numpy(rad_np).to(device=device, dtype=torch.float16) if rad_np is not None else None
+            rgb_moge = torch.from_numpy(mog_np).to(device=device, dtype=torch.float16) if mog_np is not None else None
+            rgb_rvm = (
+                torch.from_numpy(rvm_np).to(device=device, dtype=torch.float16).unsqueeze(0)
+                if rvm_np is not None else None
+            )
+            ff0 = model.foundations(
+                rgb_cradio=rgb_radio, rgb_moge=rgb_moge, rgb_rvm=rgb_rvm, rvm_state=None,
+            )
+            worker.set_rvm_state(ff0.get("rvm_state"))
+            f0_state_ready.set()
+            feat_cache[0] = (
+                ff0["moge"][0].half().cpu().numpy(),
+                ff0["cradio"][0].half().cpu().numpy() if "cradio" in ff0 else None,
+                ff0["rvm"][0].half().cpu().numpy() if "rvm" in ff0 else None,
+            )
+            next_recv_t = 1
+            del ff0, rgb_radio, rgb_moge, rgb_rvm
+            if release_stages:
+                model.foundations = None
+                empty_cache(device)
+
+        # Upload Stage 1 and Stage 2 (~1.76 GB FP16) so Stage 2 runs right after Stage 1.
+        ensure_stages_ready(model)
+        if release_stages and model.foundations is not None:
+            model.foundations = None
+        elif (not use_gpu_f0) and model.foundations is not None:
+            move_packed(model.foundations, "cpu")
+        move_packed(model.stage1, device)
+        move_packed(model.stage2, device)
+        model.stage1.eval()
+        model.stage2.eval()
+        empty_cache(device)
+
+        def ensure_features_until(t_end: int) -> None:
+            nonlocal next_recv_t
+            while next_recv_t < t_end:
+                if prod_error:
+                    raise prod_error[0]
+                t0_r, mog_np, rad_np, rvm_np = worker.recv(clip_id)
+                inflight_sem.release()
+                tc_r = mog_np.shape[0]
+                for j in range(tc_r):
+                    feat_cache[t0_r + j] = (
+                        mog_np[j],
+                        rad_np[j] if rad_np is not None else None,
+                        rvm_np[j] if rvm_np is not None else None,
+                    )
+                next_recv_t = max(next_recv_t, t0_r + tc_r)
+
+        starts = window_starts(T_all, chunk, stride)
+        overlap = max(0, chunk - stride)
+        hint_reader = make_hint_reader(full_hint_video_path, meta)
+
+        def flush_before(t_limit: int) -> None:
+            ready = []
+            for k in sorted(k for k in live_acc if k < t_limit):
+                frame = (live_acc.pop(k) / max(live_w.pop(k), 1e-6)).astype(np.float16)
+                with model_lock:
+                    mod_f = model_frames.pop(k)
+                ready.append((k, frame, mod_f))
+            if ready:
+                on_baton_frames(ready)
+
+        print(f"    Pipelined MPS (CPU-AMX foundations + GPU S1/S2): "
+              f"T={T_all}, chunk={chunk}, stride={stride}, windows={len(starts)}", flush=True)
         if chunk == 1 and stride == 1:
             # Match the CPU worker's batch boundaries: if frame 0 ran on GPU, CPU
             # sends frame 1 solo then pairs [2:4], [4:6], ...; otherwise CPU sends
@@ -807,10 +818,17 @@ def run_pipelined_mps_clip(
                 print(f"      window {i + 1}/{len(starts)} [{t0}:{t1}]", flush=True)
             flush_before(T_all + 1)
         synchronize(device)
+    except BaseException as exc:
+        main_exc = exc
+        raise
     finally:
         stop_event.set()
         f0_state_ready.set()
-        # Unblock producer if it is waiting on inflight_sem.
+        # Drain f0_queue and release inflight_sem so producer exits immediately.
+        try:
+            f0_queue.get_nowait()
+        except queue.Empty:
+            pass
         for _ in range(8):
             try:
                 inflight_sem.release()
@@ -825,5 +843,5 @@ def run_pipelined_mps_clip(
         carry_cache.clear()
         with model_lock:
             model_frames.clear()
-        if prod_error:
+        if main_exc is None and prod_error:
             raise prod_error[0]

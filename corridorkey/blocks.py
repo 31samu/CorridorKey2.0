@@ -3288,6 +3288,16 @@ class FullSpatialAttention2D(nn.Module):
         N = H * W
         BT = B * T
         pk = int(getattr(self, 'mps_kv_pool', 1) or 1)
+        query_chunk = int(getattr(self, 'inference_query_chunk_tokens', 0) or 0)
+        if query_chunk > 0 and not self.training and x.device.type == 'mps':
+            max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
+            if max_elems > 0:
+                from .mps_attention import available as native_available
+                # MPSGraph SDPA is fused O(N) memory, so unchunked execution
+                # avoids query-slice clones and extra graph compilations at 4K.
+                # Keep query chunking when falling back to unfused PyTorch SDPA.
+                if native_available():
+                    query_chunk = 0
         if (pk > 1 and x.device.type == "mps" and x.dtype == torch.float16
                 and not self.training and not torch.is_grad_enabled()
                 and self.qkv_dw is None and H >= 32 and W >= 32
@@ -3316,6 +3326,26 @@ class FullSpatialAttention2D(nn.Module):
             else:
                 k_r = apply_rotary(k_p, cos_k, sin_k)
 
+            def _run_pooled_sdpa_gated(q_in: torch.Tensor, gate_toks: torch.Tensor) -> torch.Tensor:
+                q_len = int(q_in.shape[2])
+                if query_chunk > 0 and q_len > query_chunk:
+                    from .mps_attention import prepare
+                    native_attn = prepare(q_in, k_r, v_p)
+                    out_q = q_in.new_empty((q_in.shape[0], self.num_heads, q_len, self.head_dim))
+                    for start in range(0, q_len, query_chunk):
+                        end = min(start + query_chunk, q_len)
+                        if native_attn is not None:
+                            a = native_attn(start, end)
+                        else:
+                            a = F.scaled_dot_product_attention(
+                                q_in[:, :, start:end], k_r, v_p,
+                                dropout_p=0.0, is_causal=False)
+                        a = self.attn_gate(gate_toks[:, start:end], a)
+                        out_q[:, :, start:end] = a
+                    return out_q.transpose(1, 2).reshape(q_in.shape[0], q_len, C)
+                a = _mps_sdpa(q_in, k_r, v_p)
+                return self.attn_gate.forward_flat(gate_toks, a)
+
             idx = (sparse_ctx.get("idx")
                    if (sparse_ctx is not None and sparse_ctx.get("attn_sparse") and BT == 1)
                    else None)
@@ -3339,15 +3369,18 @@ class FullSpatialAttention2D(nn.Module):
                             q_r = apply_rotary(self.q_norm(q_lin), cos_q, sin_q)
                     else:
                         q_r = apply_rotary(q_lin, cos_q, sin_q)
-                    # Bucket Q length to multiples of 512 so MPSGraph SDPA reuses
-                    # cached executables across frames instead of recompiling.
-                    k_pad = min(N, ((k_act + 511) // 512) * 512)
-                    if k_pad > k_act:
-                        q_in = F.pad(q_r, (0, 0, 0, k_pad - k_act))
-                        attn = _mps_sdpa(q_in, k_r, v_p)[:, :, :k_act, :].contiguous()
+                    if query_chunk > 0 and k_act > query_chunk:
+                        attn = _run_pooled_sdpa_gated(q_r, x_act.unsqueeze(0))[0]
                     else:
-                        attn = _mps_sdpa(q_r, k_r, v_p)
-                    attn = self.attn_gate.forward_flat(x_act.unsqueeze(0), attn)[0]
+                        # Bucket Q length to multiples of 512 so MPSGraph SDPA reuses
+                        # cached executables across frames instead of recompiling.
+                        k_pad = min(N, ((k_act + 511) // 512) * 512)
+                        if k_pad > k_act:
+                            q_in = F.pad(q_r, (0, 0, 0, k_pad - k_act))
+                            attn = _mps_sdpa(q_in, k_r, v_p)[:, :, :k_act, :].contiguous()
+                        else:
+                            attn = _mps_sdpa(q_r, k_r, v_p)
+                        attn = self.attn_gate.forward_flat(x_act.unsqueeze(0), attn)[0]
                     out_full = scatter_rows_fp16(self.proj(attn), idx, N)
                     if out_full is not None:
                         return out_full.reshape(B, T, H, W, C)
@@ -3362,11 +3395,9 @@ class FullSpatialAttention2D(nn.Module):
                     q_r = apply_rotary(self.q_norm(q_lin), cos_q, sin_q)
             else:
                 q_r = apply_rotary(q_lin, cos_q, sin_q)
-            attn = _mps_sdpa(q_r, k_r, v_p)
-            attn = self.attn_gate.forward_flat(tokens, attn)
+            attn = _run_pooled_sdpa_gated(q_r, tokens)
             return self.proj(attn).reshape(B, T, H, W, C)
 
-        query_chunk = int(getattr(self, 'inference_query_chunk_tokens', 0) or 0)
         if self.qkv_dw is not None:
             y = self.qkv_dw(self.qkv.qkv(x))
             fast = None
@@ -3392,15 +3423,6 @@ class FullSpatialAttention2D(nn.Module):
         )
 
         gate_tokens = x.reshape(BT, N, C)
-        if query_chunk > 0 and not self.training and x.device.type == 'mps':
-            max_elems = int(getattr(self, 'inference_max_attn_elems', 0) or 0)
-            if max_elems > 0:
-                from .mps_attention import available as native_available
-                # MPSGraph SDPA is fused O(N) memory, so unchunked execution
-                # avoids query-slice clones and extra graph compilations at 4K.
-                # Keep query chunking when falling back to unfused PyTorch SDPA.
-                if native_available():
-                    query_chunk = 0
         native_attention = None
         if query_chunk > 0 and not self.training and N > query_chunk and x.device.type == 'mps':
             from .mps_attention import prepare
