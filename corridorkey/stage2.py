@@ -711,6 +711,7 @@ class Stage2(nn.Module):
         self.enable_mae_mask_tokens = bool(enable_mae_mask_tokens)
         self.use_patch_2 = not self.enable_mae_mask_tokens
         self.fast_reconstruction = False
+        self.mps_sparse_enabled = False
         self.refine4_enabled = int(refine4_blocks) > 0
         qkv_plan = _stage2_qkv_kernels(
             num_blocks,
@@ -984,7 +985,8 @@ class Stage2(nn.Module):
     ) -> dict | None:
         w0 = getattr(self, "_aux_alpha_w0", None)
         b0 = getattr(self, "_aux_alpha_b0", None)
-        if (w0 is None or b0 is None or not self.fast_reconstruction
+        if (not self.mps_sparse_enabled or w0 is None or b0 is None
+                or not self.fast_reconstruction
                 or self.training or torch.is_grad_enabled()
                 or self.refine4 is not None or baton_flat.device.type != "mps"
                 or baton_flat.dtype != torch.float16 or baton_flat.shape[0] != 1

@@ -545,20 +545,26 @@ def _collect_stage_stream_plan(stage1, stage2, *, fp16: bool, bf16: bool):
 
 
 def _prepare_mps_inference(model, *, bf16: bool, fp16: bool = False,
+                           fast_approx: bool = False,
                            prepare_stages: bool = True):
     _prepare_mps_foundations(model.foundations, bf16=bf16, fp16=fp16)
+    use_approx = bool(fp16 and fast_approx)
     if prepare_stages:
-        s1_kv = os.environ.get("CORRIDORKEY_MPS_S1_KV_POOL", "2") != "1"
+        s1_kv = use_approx and (os.environ.get("CORRIDORKEY_MPS_S1_KV_POOL", "2") != "1")
         _prepare_mps_stage(model.stage1, bf16=bf16, fp16=fp16, enable_kv_pool=s1_kv)
-        if fp16:
+        if use_approx:
             _attach_stage2_aux_probe(model.stage1, model.stage2)
-        _prepare_mps_stage(model.stage2, bf16=bf16, fp16=fp16, enable_kv_pool=True)
+        if hasattr(model.stage2, "mps_sparse_enabled"):
+            model.stage2.mps_sparse_enabled = use_approx
+        _prepare_mps_stage(model.stage2, bf16=bf16, fp16=fp16, enable_kv_pool=use_approx)
     if fp16:
         model._mps_stage_dtype = torch.float16
         model._mps_optimized = True
+        model._mps_fast_approx = use_approx
     elif bf16:
         model._mps_stage_dtype = None
         model._mps_optimized = True
+        model._mps_fast_approx = False
 
 
 def ensure_stages_ready(model) -> None:
@@ -575,15 +581,23 @@ def ensure_stages_ready(model) -> None:
         print("  Fast MPS reconstruction enabled", flush=True)
     elif fast_recon is False:
         print("  Unsupported output head, using standard reconstruction", flush=True)
+    if getattr(model, "_mps_fast_approx", False):
+        print("  Fast MPS approximate mode enabled (KV pooling + sparse Stage 2)", flush=True)
 
 
 def load_model(paths: RuntimePaths, device: str = "cuda", *,
                mps_fast_load=False, mps_bf16=False, mps_fp16=False,
+               mps_fast_approx=False,
                mps_fast_reconstruction=False, defer_stages=False) -> CorridorKeyV3:
     paths.validate()
     prepare_runtime_environment(paths)
     is_mps = torch.device(device).type == "mps"
-    mps_fp16 = bool(mps_fp16) and is_mps
+    env_fast_approx = (
+        os.environ.get("CORRIDORKEY_MPS_FAST_APPROX", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+    mps_fast_approx = (bool(mps_fast_approx) or env_fast_approx) and is_mps
+    mps_fp16 = (bool(mps_fp16) or mps_fast_approx) and is_mps
     mps_bf16 = (bool(mps_bf16) or bool(mps_fast_reconstruction)) and not mps_fp16
     optimize = is_mps and (mps_fast_load or mps_bf16 or mps_fp16)
     checkpoint_init = optimize and (mps_bf16 or mps_fp16)
@@ -634,7 +648,8 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
         model._runtime_device = torch.device(device)
         model._foundation_worker_cfg = worker_cfg
         model.eval()
-        _prepare_mps_inference(model, bf16=mps_bf16, fp16=mps_fp16, prepare_stages=False)
+        _prepare_mps_inference(model, bf16=mps_bf16, fp16=mps_fp16,
+                               fast_approx=mps_fast_approx, prepare_stages=False)
         if mps_fp16 and defer_stages:
             from .mps_pipeline import get_or_start_worker
             get_or_start_worker(model)
@@ -675,13 +690,14 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
                     f"missing={missing[:8]} unexpected={unexpected[:8]}")
             stage1.eval()
             stage2.eval()
-            s1_kv = os.environ.get("CORRIDORKEY_MPS_S1_KV_POOL", "2") != "1"
+            s1_kv = mps_fast_approx and (os.environ.get("CORRIDORKEY_MPS_S1_KV_POOL", "2") != "1")
             _prepare_mps_stage(stage1, bf16=mps_bf16, fp16=mps_fp16, prepacked=prepacked.get("stage1"),
                                enable_kv_pool=s1_kv)
-            if mps_fp16:
+            if mps_fast_approx:
                 _attach_stage2_aux_probe(stage1, stage2)
+            stage2.mps_sparse_enabled = bool(mps_fast_approx)
             _prepare_mps_stage(stage2, bf16=mps_bf16, fp16=mps_fp16, prepacked=prepacked.get("stage2"),
-                               enable_kv_pool=True)
+                               enable_kv_pool=mps_fast_approx)
             del prepacked
             fast_recon = None
             if want_fast_recon:
@@ -698,6 +714,8 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
                 print("  Fast MPS reconstruction enabled", flush=True)
             elif fast_recon is False:
                 print("  Unsupported output head, using standard reconstruction", flush=True)
+            if mps_fast_approx:
+                print("  Fast MPS approximate mode enabled (KV pooling + sparse Stage 2)", flush=True)
             return model
 
         def _load_stages_bg() -> None:
@@ -724,13 +742,16 @@ def load_model(paths: RuntimePaths, device: str = "cuda", *,
     model.eval()
     del ckpt
     if optimize:
-        _prepare_mps_inference(model, bf16=mps_bf16, fp16=mps_fp16)
+        _prepare_mps_inference(model, bf16=mps_bf16, fp16=mps_fp16,
+                               fast_approx=mps_fast_approx)
         if mps_fast_reconstruction or mps_fp16:
             model.stage2.fast_reconstruction = _supports_patch_projection(model.stage2.depatchify)
             if model.stage2.fast_reconstruction:
                 print("  Fast MPS reconstruction enabled", flush=True)
             else:
                 print("  Unsupported output head, using standard reconstruction", flush=True)
+        if mps_fast_approx:
+            print("  Fast MPS approximate mode enabled (KV pooling + sparse Stage 2)", flush=True)
     return model
 
 

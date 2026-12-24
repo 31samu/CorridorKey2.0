@@ -865,3 +865,39 @@ def test_preprocess_video_frame_lanczos_negative_edge_matches_signed_srgb():
     assert torch.equal(got_model, expected_model)
 
 
+def test_prepare_mps_fp16_fast_approx_is_opt_in():
+    def _make_dummy_model():
+        m = nn.Module()
+        m.foundations = nn.Module()
+        m.foundations.moge = None
+        m.foundations.cradio = None
+        m.foundations.rvm = None
+        m.stage1 = nn.Module()
+        m.stage1.attn = blocks.FullSpatialAttention2D(32, 4)
+        m.stage1.aux_depatchify = nn.Module()
+        m.stage1.aux_depatchify.fourier = None
+        m.stage1.aux_depatchify.deconv = nn.ConvTranspose2d(16, 4, 16, stride=8, padding=4)
+        m.stage2 = nn.Module()
+        m.stage2.attn = blocks.FullSpatialAttention2D(32, 4)
+        m.stage2.mps_sparse_enabled = False
+        return m
+
+    exact = _make_dummy_model()
+    _prepare_mps_inference(exact, bf16=False, fp16=True)
+    assert exact._mps_fast_approx is False
+    assert getattr(exact.stage1.attn, "mps_kv_pool", 1) == 1
+    assert getattr(exact.stage2.attn, "mps_kv_pool", 1) == 1
+    assert exact.stage2.mps_sparse_enabled is False
+    assert not hasattr(exact.stage2, "_aux_alpha_w0")
+
+    approx = _make_dummy_model()
+    _prepare_mps_inference(approx, bf16=False, fp16=True, fast_approx=True)
+    assert approx._mps_fast_approx is True
+    assert getattr(approx.stage1.attn, "mps_kv_pool", 1) == 2
+    assert getattr(approx.stage2.attn, "mps_kv_pool", 1) == 2
+    assert approx.stage2.mps_sparse_enabled is True
+    assert hasattr(approx.stage2, "_aux_alpha_w0")
+    assert hasattr(approx.stage2, "_aux_alpha_b0")
+
+
+

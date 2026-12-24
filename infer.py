@@ -77,6 +77,10 @@ def main():
     ap.add_argument("--mps_fp16", action="store_true",
                     help="Run MPS Stage 1 and Stage 2 in pure FP16 without autocast overhead. "
                          "Includes fast loading and fast reconstruction.")
+    ap.add_argument("--mps_fast_approx", action="store_true",
+                    help="Opt into approximate MPS FP16 inference (2x2 KV pooling and aux-guided "
+                         "sparse Stage 2) for sub-second 1080p speed. Includes --mps_fp16. "
+                         "Small matte differences are possible on ambiguous regions.")
     ap.add_argument("--mps_fast_reconstruction", action="store_true",
                     help="Use FP32 patch projection for the MPS Stage 2 output. Includes --mps_bf16. "
                          "Small pixel differences are possible.")
@@ -208,6 +212,7 @@ def main():
     defer = device.type == "mps" and (auto_vram or args.low_vram)
     model = load_model(paths, device=device, mps_fast_load=args.mps_fast_load,
                        mps_bf16=args.mps_bf16, mps_fp16=args.mps_fp16,
+                       mps_fast_approx=args.mps_fast_approx,
                        mps_fast_reconstruction=args.mps_fast_reconstruction,
                        defer_stages=defer)
     _wait_for_input_ready()
