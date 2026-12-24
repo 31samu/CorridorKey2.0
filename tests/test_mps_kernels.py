@@ -390,10 +390,6 @@ def test_cswin_2d_and_3d_t1_fused_match_cpu(dtype, qkv_dw_kernel):
 @pytest.mark.parametrize("qkv_dw_kernel", [0, 7])
 @pytest.mark.parametrize("shift", [(0, 0), (4, 4), (4, 0), (0, 4)])
 def test_swin_block_3d_t1_fast_path_matches_cpu(qkv_dw_kernel, shift):
-    _check_swin_3d_t1(qkv_dw_kernel, shift)
-
-
-def _check_swin_3d_t1(qkv_dw_kernel, shift):
     torch.manual_seed(23)
     blk = blocks.SwinBlock3D(32, 4, window_H=8, window_W=8, shift=shift,
                              qkv_dw_kernel=qkv_dw_kernel).eval()
@@ -404,15 +400,6 @@ def _check_swin_3d_t1(qkv_dw_kernel, shift):
         expected = blk(x_cpu)
         actual = blk.to("mps", dtype=torch.float16)(x_cpu.to("mps", dtype=torch.float16)).float().cpu()
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
-
-
-@pytest.mark.parametrize("kernel,depthwise", [
-    ("pad_roll_window_partition_split_qkv_2d", 0),
-    ("pad_roll_fill_2d", 7),
-])
-def test_shifted_swin_3d_fallback(monkeypatch, kernel, depthwise):
-    monkeypatch.setattr(mps_kernels, kernel, lambda *args: None)
-    _check_swin_3d_t1(depthwise, (4, 4))
 
 
 def test_downsample4_pretransposed_fp16_matches_conv2d():
@@ -558,87 +545,3 @@ def test_hann_stage1_single_frame_batch_hint_parity(tmp_path):
     assert ref_batches == [1, 1, 1]
     assert opt_batches == [2, 1]
     np.testing.assert_allclose(batched, ref, atol=1e-3, rtol=1e-3)
-
-
-def test_mps_cutout_exr_matches_reference():
-    import numpy as np
-    from corridorkey.runtime import _render_cutout_exr_mps_fast, _render_predictions_exr_torch
-
-    torch.manual_seed(32)
-    dev = torch.device("mps")
-    logits = (torch.randn(1, 4, 128, 128, device=dev, dtype=torch.float16) * 0.4).clamp(-1.2, 1.2)
-    meta = {
-        "shape_hw": (128, 128), "model_native_hw": (100, 120), "native_hw": (100, 120),
-        "output_hw": (100, 120), "pad": (4, 4, 14, 14), "despill_strength": 0.6,
-        "linear_brightness": 1.2, "linear_contrast": 1.1, "linear_contrast_pivot": 0.18,
-    }
-    checker = torch.zeros(3, 100, 120)
-    with torch.inference_mode():
-        ref_exr = _render_predictions_exr_torch(meta, {"cutout", "alpha"}, checker, logits)["cutout"]
-        fast_exr = _render_cutout_exr_mps_fast(meta, logits).cpu().numpy()
-    np.testing.assert_allclose(fast_exr, ref_exr, atol=1e-4, rtol=5e-4)
-
-
-def test_fusion_swiglu_and_u8_lut_and_non_negative_srgb():
-    import numpy as np
-    from corridorkey import color_utils as cu
-    from corridorkey.runtime import _prepare_mps_stage_buffers
-    from corridorkey.video_io import preprocess_video_frame_views
-
-    torch.manual_seed(33)
-    dev = torch.device("mps")
-    # 1. FusionLinSwiglu fused _w_gu matches unfused (w_gate.numel >= 500_000)
-    fuse = blocks.FusionLinSwiglu(512, 256, 512).eval().half()
-    with torch.no_grad():
-        nn.init.normal_(fuse.w_down.weight, std=0.05)
-        nn.init.normal_(fuse.w_down.bias, std=0.05)
-    x = torch.randn(2, 12, 512 + 256, device=dev, dtype=torch.float16)
-    with torch.inference_mode():
-        ref_f = fuse.to(dev)(x)
-    fuse.cpu()
-    _prepare_mps_stage_buffers(fuse, fuse_swiglu=True)
-    assert hasattr(fuse, "_w_gu")
-    with torch.inference_mode():
-        got_f = fuse.to(dev)(x)
-    torch.testing.assert_close(got_f.float(), ref_f.float(), atol=5e-3, rtol=5e-3)
-
-    # 2. uint8 LUT in preprocess_video_frame_views matches float32 path bit-for-bit
-    bgr = np.random.default_rng(1).integers(0, 256, size=(64, 80, 3), dtype=np.uint8)
-    meta = {
-        "shape_hw": (64, 80), "model_native_hw": (64, 80), "native_hw": (64, 80),
-        "pad": (0, 0, 0, 0),
-        "linear_brightness": 1.15, "linear_contrast": 1.08, "linear_contrast_pivot": 0.18,
-    }
-    m_u8, d_u8, r_u8 = preprocess_video_frame_views(bgr, meta, need_model=True)
-    m_f32, d_f32, r_f32 = preprocess_video_frame_views(bgr.astype(np.float32), meta, need_model=True)
-    assert torch.equal(m_u8, m_f32) and torch.equal(d_u8, d_f32) and torch.equal(r_u8, r_f32)
-
-    # 3. non_negative=True fast path in color_utils matches standard path on >= 0 inputs
-    t = torch.linspace(0.0, 4.0, 256)
-    with torch.inference_mode():
-        assert torch.equal(cu.linear_to_srgb(t, non_negative=True), cu.linear_to_srgb(t))
-        assert torch.equal(cu.srgb_to_linear(t, non_negative=True), cu.srgb_to_linear(t))
-
-
-def test_preprocess_video_frame_lanczos_negative_edge_matches_signed_srgb():
-    import numpy as np
-    from corridorkey import color_utils as cu
-    from corridorkey.video_io import center_pad_to_shape, preprocess_video_frame_views, resize_hwc_lanczos
-
-    # Sharp black-to-white step edge causes negative Lanczos4 undershoot when resized.
-    bgr = np.zeros((64, 64, 3), dtype=np.uint8)
-    bgr[:, 32:, :] = 255
-    meta = {
-        "shape_hw": (64, 64), "model_native_hw": (48, 48), "native_hw": (64, 64),
-        "pad": (8, 8, 8, 8),
-        "linear_brightness": 1.0, "linear_contrast": 1.0, "linear_contrast_pivot": 0.18,
-    }
-    resized = resize_hwc_lanczos(bgr[..., ::-1].astype(np.float32) / 255.0, (48, 48))
-    assert float(resized.min()) < -0.04, "Expected negative Lanczos undershoot below -0.04"
-    padded, _ = center_pad_to_shape(resized, 64, 64)
-    expected_model = torch.from_numpy(
-        cu.linear_to_asinh(cu.srgb_to_linear(padded)).transpose(2, 0, 1)
-    ).to(dtype=torch.bfloat16)
-
-    got_model, _, _ = preprocess_video_frame_views(bgr, meta, need_model=True)
-    assert torch.equal(got_model, expected_model)

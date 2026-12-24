@@ -343,8 +343,7 @@ def _prepare_mps_stage_buffers(stage: torch.nn.Module, *, fuse_swiglu: bool) -> 
             module.register_buffer("_w_t", wt, persistent=False)
             module.conv.weight = torch.nn.Parameter(
                 wt.t().unflatten(1, (in_c, kh, kw)), requires_grad=False)
-        elif (fuse_swiglu and cls in ("SwiGLU", "FusionLinSwiglu")
-              and getattr(module, "dw", None) is None
+        elif (fuse_swiglu and cls == "SwiGLU" and getattr(module, "dw", None) is None
               and module.w_gate.weight.numel() >= 500_000):
             hidden = module.w_gate.weight.shape[0]
             w_gu = torch.cat((module.w_gate.weight.detach(), module.w_up.weight.detach()), dim=0).contiguous()
@@ -484,7 +483,7 @@ def _collect_stage_stream_plan(stage1, stage2, *, fp16: bool, bf16: bool):
     if fp16:
         for prefix, stage in (("stage1", stage1), ("stage2", stage2)):
             for mname, mod in stage.named_modules():
-                if (mod.__class__.__name__ in ("SwiGLU", "FusionLinSwiglu")
+                if (mod.__class__.__name__ == "SwiGLU"
                         and getattr(mod, "dw", None) is None
                         and mod.w_gate.weight.numel() >= 500_000):
                     base = f"{prefix}.{mname}." if mname else f"{prefix}."
@@ -1090,13 +1089,12 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
         hint_reader = make_hint_reader(full_hint_video_path, meta)
         stage_dtype = getattr(model, "_mps_stage_dtype", None) if device.type == "mps" else None
 
-        # Batch independent single-frame Stage 1 calls along B on MPS at <=720p
-        # to amortize weights. At 1080p+, B=1 saves >2 GiB and avoids banded
-        # PatchifyConv unfold on the stem.
+        # Batch independent single-frame Stage 1 calls along B on MPS to amortize
+        # Stage 1 weights (927 MB) and improve /64 GEMM efficiency with identical math.
         s1_single_batch = 1
         if (allow_single_batch and chunk == 1 and stride == 1 and device.type == "mps"
                 and getattr(model, "_mps_optimized", False) and has_vfm_precomputed):
-            if H * W <= 1280 * 768:
+            if H * W <= 1920 * 1152:
                 s1_single_batch = 2
 
         if s1_single_batch > 1:
@@ -1405,25 +1403,6 @@ def _chw_to_bgra_f32_cpu(rgb: torch.Tensor, alpha: torch.Tensor) -> np.ndarray:
             .contiguous().cpu().numpy().astype(np.float32, copy=False))
 
 
-def _render_cutout_exr_mps_fast(meta: dict, logits: torch.Tensor) -> torch.Tensor | None:
-    if (logits.device.type != "mps" or logits.dtype != torch.float16
-            or logits.shape[0] != 1 or meta["model_native_hw"] != meta["output_hw"]):
-        return None
-    from .mps_kernels import render_cutout_exr_bgra_f32
-    pad_l, _, pad_t, _ = meta["pad"]
-    h_out, w_out = meta["output_hw"]
-    knee = float(cu.HDR_ASINH_KNEE)
-    denom = float(np.arcsinh(float(cu.HDR_ASINH_REF) / knee))
-    return render_cutout_exr_bgra_f32(
-        logits, pad_t, pad_l, h_out, w_out,
-        knee=knee, denom=denom,
-        despill=float(meta.get("despill_strength", 0.5)),
-        gain=float(meta.get("linear_brightness", 1.0)),
-        contrast=float(meta.get("linear_contrast", 1.0)),
-        pivot=float(meta.get("linear_contrast_pivot", 0.18)),
-    )
-
-
 def _render_predictions_exr_torch(meta: dict, outputs: set[str],
                                   checker: torch.Tensor,
                                   logits: torch.Tensor) -> dict[str, np.ndarray]:
@@ -1434,10 +1413,6 @@ def _render_predictions_exr_torch(meta: dict, outputs: set[str],
     negative values the model may emit) survive into the EXR files. Alpha is a
     matte and stays clamped to [0, 1].
     """
-    if outputs == {"cutout"}:
-        fast = _render_cutout_exr_mps_fast(meta, logits)
-        if fast is not None:
-            return {"cutout": fast.cpu().numpy()}
     alpha_model = logits[:, 0:1].float()
     pa_model = _crop_native_torch(alpha_model, meta).clamp(0.0, 1.0)
     despill_strength = float(meta.get("despill_strength", 0.5))
@@ -1495,7 +1470,7 @@ def _render_predictions_torch(meta: dict, outputs: set[str],
     pf_model = _crop_native_torch(fg_model, meta)
     pf_linear = _linear_adjust_inverse_torch(cu.asinh_to_linear(pf_model), meta)
     pf_linear_pos = pf_linear.clamp(min=0.0)
-    pf = _resize_output_torch(cu.linear_to_srgb(pf_linear_pos, non_negative=True), meta).clamp(0.0, 1.0)
+    pf = _resize_output_torch(cu.linear_to_srgb(pf_linear_pos), meta).clamp(0.0, 1.0)
     if "fg" in outputs:
         rendered["fg"] = _srgb_to_bgr_uint16_cpu(pf)
     if "cutout" in outputs:
@@ -1512,9 +1487,9 @@ def _render_predictions_torch(meta: dict, outputs: set[str],
         alpha = pa
         pf_despill = _despill_average_srgb_torch(pf, strength=despill_strength)
         comp_despill_lin = (
-            cu.srgb_to_linear(pf_despill, non_negative=True) * alpha + bg_lin * (1.0 - alpha))
+            cu.srgb_to_linear(pf_despill) * alpha + bg_lin * (1.0 - alpha))
         comp_despill = cu.linear_to_srgb(
-            comp_despill_lin.clamp(min=0.0), non_negative=True).clamp(0.0, 1.0)
+            comp_despill_lin.clamp(min=0.0)).clamp(0.0, 1.0)
         rendered["checker"] = _srgb_to_bgr_uint16_cpu(comp_despill)
     return rendered
 
@@ -1835,16 +1810,7 @@ def _run_clip(model, input_path, output_dir, cfg, writer_cfg, meta, passes,
 
         stage_dtype = getattr(model, "_mps_stage_dtype", None) if device.type == "mps" else None
 
-        pending_cutout = None
-
-        def flush_pending_cutout():
-            nonlocal pending_cutout
-            if pending_cutout is not None:
-                writers["cutout"].write_many(pending_cutout.cpu().numpy())
-                pending_cutout = None
-
         def write_prediction_batches(items):
-            nonlocal pending_cutout
             device = next(model.stage2.parameters()).device
             for offset in range(0, len(items), stage2_batch):
                 sub = items[offset:offset + stage2_batch]
@@ -1864,17 +1830,6 @@ def _run_clip(model, input_path, output_dir, cfg, writer_cfg, meta, passes,
                     logits = model.stage2(rgb_t, baton_t)
                     if isinstance(logits, tuple):
                         logits = logits[0]
-                if use_sequence and cfg.outputs == {"cutout"}:
-                    fast_gpu = _render_cutout_exr_mps_fast(meta, logits[0])
-                    if fast_gpu is not None:
-                        # Drain the previous frame's GPU->CPU readback only AFTER
-                        # submitting this frame's Stage 2 + render work to Metal.
-                        flush_pending_cutout()
-                        pending_cutout = fast_gpu
-                        del fast_gpu
-                        del logits, baton_t, rgb_t, baton_np
-                        continue
-                flush_pending_cutout()
                 render_fn = (_render_predictions_exr_torch if use_sequence
                              else _render_predictions_torch)
                 rendered = render_fn(meta, cfg.outputs, checker_t, logits[0])
@@ -1950,7 +1905,6 @@ def _run_clip(model, input_path, output_dir, cfg, writer_cfg, meta, passes,
                     reader.close()
                 _close_memmap(baton)
                 del baton, cached_model_frames, cached_batons
-        flush_pending_cutout()
     finally:
         try:
             writer_cleanup.close()

@@ -576,25 +576,9 @@ class FusionLinSwiglu(nn.Module):
         if self.w_down.bias is not None:
             nn.init.zeros_(self.w_down.bias)
 
-    def _fused_mps(self, h: torch.Tensor, w_gu: torch.Tensor) -> torch.Tensor:
-        b_gu = getattr(self, '_b_gu', None)
-        gu = F.linear(h, w_gu, b_gu)
-        from .mps_kernels import silu_mul_split
-        gated = silu_mul_split(gu)
-        if gated is None:
-            g, u = gu.chunk(2, dim=-1)
-            gated = F.silu(g) * u
-        return self.w_down(gated)
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x: (..., in_dim). Returns (..., out_dim). At t=0, output is a
         stable projection of the VFM portion of the input; aux/SwiGLU are zero."""
-        w_gu = getattr(self, '_w_gu', None)
-        use_fused = (
-            w_gu is not None and not self.training and not torch.is_grad_enabled()
-            and x.device.type == "mps"
-            and w_gu.device == x.device and w_gu.dtype == x.dtype
-        )
         chunk_tokens = int(getattr(self, 'inference_chunk_tokens', 0) or 0)
         if (chunk_tokens > 0 and not self.training
                 and x.numel() // x.shape[-1] > chunk_tokens):
@@ -605,14 +589,12 @@ class FusionLinSwiglu(nn.Module):
                 yi = y[start:start + chunk_tokens]
                 shortcut = self.linear_shortcut(yi)
                 h = self.norm(yi)
-                nonlinear = (self._fused_mps(h, w_gu) if use_fused
-                             else self.w_down(F.silu(self.w_gate(h)) * self.w_up(h)))
+                nonlinear = self.w_down(F.silu(self.w_gate(h)) * self.w_up(h))
                 out[start:start + yi.shape[0]] = shortcut + nonlinear
             return out.reshape(shape)
         shortcut = self.linear_shortcut(x)
         h = self.norm(x)
-        nonlinear = (self._fused_mps(h, w_gu) if use_fused
-                     else self.w_down(F.silu(self.w_gate(h)) * self.w_up(h)))
+        nonlinear = self.w_down(F.silu(self.w_gate(h)) * self.w_up(h))
         return shortcut + nonlinear
 
 
@@ -1354,52 +1336,45 @@ class SwinAttention2D(nn.Module):
         )
 
         gate_logits = None
-        gate_map_2d = None
-        gate_shifted = False
         if self.qkv_dw is not None:
+            y = self.qkv.qkv(x_orig)
+            y = self.qkv_dw(y)
             fast_qkv = None
+            fast_gate = None
             if mps_fast:
-                from .mps_kernels import pad_roll_fill_2d, window_partition_split_qkv_2d
-                y_lin = self.qkv.qkv(x_orig)
-                if has_pad or sh or sw:
-                    y_pr = pad_roll_fill_2d(y_lin, self.qkv.qkv.bias, Hp, Wp, sh, sw)
-                    y = self.qkv_dw(y_pr) if y_pr is not None else None
-                else:
-                    y = self.qkv_dw(y_lin)
-                if y is not None:
-                    fast_qkv = window_partition_split_qkv_2d(y, w, self.num_heads, self.head_dim)
-                    gate_map_2d = self.attn_gate.proj(x_orig)
-                    gate_shifted = (out_shift is not None and (out_shift[0] != 0 or out_shift[1] != 0)
-                                    and sh == 0 and sw == 0)
+                from .mps_kernels import pad_roll_window_partition_2d, window_partition_split_qkv_2d
+                fast_qkv = window_partition_split_qkv_2d(y, w, self.num_heads, self.head_dim)
+                # Partition only the tiny (B, H, W, num_heads) gate logits instead of full C channels.
+                gate_map = self.attn_gate.proj(x_orig)
+                fast_gate = pad_roll_window_partition_2d(gate_map, w, 0, 0)
             if fast_qkv is not None:
                 q, k, v = fast_qkv
-                gate_tokens = None
             else:
-                x_dw = x_orig
                 if has_pad:
-                    x_dw = F.pad(x_dw, (0, 0, 0, pad_w, 0, pad_h))
-                if sh or sw:
-                    x_dw = _cyclic_shift_2d(x_dw, (-sh, -sw))
-                y = self.qkv_dw(self.qkv.qkv(x_dw))
+                    y = F.pad(y, (0, 0, 0, pad_w, 0, pad_h))
                 windows, _ = window_partition_2d(y, w)
                 qkv = (windows.reshape(nW_total, N, 3, self.num_heads, self.head_dim)
                               .permute(2, 0, 3, 1, 4)
                               .contiguous())
                 q, k, v = qkv.unbind(dim=0)
-                gate_windows, _ = window_partition_2d(x_dw, w)
+            if fast_gate is not None:
+                gate_logits = fast_gate[0]
+                gate_tokens = None
+            else:
+                gate_src = x_orig
+                if has_pad:
+                    gate_src = F.pad(gate_src, (0, 0, 0, pad_w, 0, pad_h))
+                gate_windows, _ = window_partition_2d(gate_src, w)
                 gate_tokens = gate_windows.reshape(nW_total, N, C)
         else:
-            fast_qkv = None
+            fast_tokens = None
             if mps_fast:
-                from .mps_kernels import pad_roll_window_partition_split_qkv_2d
-                # Run QKV on unpadded (B, H, W, C) tokens so padded dummies never enter F.linear.
-                qkv_raw = self.qkv.qkv(x_orig)
-                fast_qkv = pad_roll_window_partition_split_qkv_2d(
-                    qkv_raw, w, self.num_heads, self.head_dim, sh, sw)
-            if fast_qkv is not None:
-                q, k, v = fast_qkv
-                gate_map_2d = self.attn_gate.proj(x_orig)
-                gate_tokens = None
+                from .mps_kernels import pad_roll_window_partition_2d
+                res = pad_roll_window_partition_2d(x_orig, w, sh, sw)
+                if res is not None:
+                    fast_tokens = res[0]
+            if fast_tokens is not None:
+                tokens = fast_tokens
             else:
                 if has_pad:
                     # F.pad arg order for (B, H, W, C): (C_l, C_r, W_l, W_r, H_l, H_r)
@@ -1408,8 +1383,8 @@ class SwinAttention2D(nn.Module):
                     x = _cyclic_shift_2d(x, (-sh, -sw))
                 windows, _ = window_partition_2d(x, w)
                 tokens = windows.reshape(nW_total, N, C)
-                q, k, v = self.qkv(tokens)
-                gate_tokens = tokens
+            q, k, v = self.qkv(tokens)
+            gate_tokens = tokens
         # q, k, v: (nW_total, num_heads, N, head_dim)
         cos, sin = self.rope.get_cos_sin(w, w, device=x.device)
         q, k = _apply_qk_norm_rope(
@@ -1484,31 +1459,11 @@ class SwinAttention2D(nn.Module):
         else:
             attn = _mps_sdpa(q, k, v)
 
-        osh, osw = out_shift if out_shift is not None else (sh, sw)
-        H_out, W_out = out_hw if out_hw is not None else (H, W)
-        if mps_fast and gate_map_2d is not None:
-            from .mps_kernels import window_unpartition_gate_roll_crop_2d
-            unp = window_unpartition_gate_roll_crop_2d(
-                attn, gate_map_2d, w, H_out, W_out, Hp, Wp, B, osh, osw,
-                gate_shifted=gate_shifted)
-            if unp is not None:
-                # Run output proj on unpadded (B, H_out, W_out, C) real tokens only.
-                return self.proj(unp)
-            # Fallback if Metal kernel was disabled at runtime.
-            from .mps_kernels import pad_roll_window_partition_2d
-            fg = pad_roll_window_partition_2d(gate_map_2d, w, 0 if gate_shifted else sh, 0 if gate_shifted else sw)
-            if fg is not None:
-                gate_logits = fg[0]
-            else:
-                g_src = gate_map_2d
-                if g_src.shape[1] != Hp or g_src.shape[2] != Wp:
-                    g_src = F.pad(g_src, (0, 0, 0, Wp - g_src.shape[2], 0, Hp - g_src.shape[1]))
-                if (not gate_shifted) and (sh or sw):
-                    g_src = _cyclic_shift_2d(g_src, (-sh, -sw))
-                gw, _ = window_partition_2d(g_src, w)
-                gate_logits = gw.reshape(nW_total, N, self.num_heads)
         attn = self.attn_gate.forward_flat(gate_tokens, attn, precomputed_logits=gate_logits)
         attn = self.proj(attn)
+
+        osh, osw = out_shift if out_shift is not None else (sh, sw)
+        H_out, W_out = out_hw if out_hw is not None else (H, W)
         if mps_fast:
             from .mps_kernels import window_unpartition_roll_crop_2d
             fast_out = window_unpartition_roll_crop_2d(attn, w, H_out, W_out, Hp, Wp, B, osh, osw)
@@ -1771,46 +1726,32 @@ class SwinAttention3D(nn.Module):
         )
         if mps_fast_2d:
             from .mps_kernels import (
-                pad_roll_window_partition_split_qkv_2d,
+                pad_roll_window_partition_2d,
                 window_partition_split_qkv_2d,
-                window_unpartition_gate_roll_crop_2d,
+                window_unpartition_roll_crop_2d,
             )
             x2d = x[:, 0]
             w = H_w
-            gate_map_2d = None
-            gate_shifted = False
+            gate_logits = None
+            gate_tokens = None
             if self.qkv_dw is not None:
-                from .mps_kernels import pad_roll_fill_2d
-                y_lin = self.qkv.qkv(x2d)
-                if has_pad or sh or sw:
-                    y_pr = pad_roll_fill_2d(y_lin, self.qkv.qkv.bias, Hp, Wp, sh, sw)
-                    y = self.qkv_dw(y_pr) if y_pr is not None else None
-                else:
-                    y = self.qkv_dw(y_lin)
-                fast_qkv = (window_partition_split_qkv_2d(y, w, self.num_heads, self.head_dim)
-                            if y is not None else None)
-                if fast_qkv is not None:
+                y = self.qkv.qkv(x2d)
+                y = self.qkv_dw(y)
+                fast_qkv = window_partition_split_qkv_2d(y, w, self.num_heads, self.head_dim)
+                fast_gate = pad_roll_window_partition_2d(self.attn_gate.proj(x2d), w, 0, 0)
+                if fast_qkv is not None and fast_gate is not None:
                     q, k, v = fast_qkv
-                    gate_map_2d = self.attn_gate.proj(x2d)
-                    gate_shifted = (out_shift is not None and (out_shift[0] != 0 or out_shift[1] != 0)
-                                    and sh == 0 and sw == 0)
+                    gate_logits = fast_gate[0]
                 else:
                     mps_fast_2d = False
             else:
-                qkv_raw = self.qkv.qkv(x2d)
-                fast_qkv = pad_roll_window_partition_split_qkv_2d(
-                    qkv_raw, w, self.num_heads, self.head_dim, sh, sw)
-                if fast_qkv is not None:
-                    q, k, v = fast_qkv
-                    gate_map_2d = self.attn_gate.proj(x2d)
+                res = pad_roll_window_partition_2d(x2d, w, sh, sw)
+                if res is not None:
+                    tokens = res[0]
+                    q, k, v = self.qkv(tokens)
+                    gate_tokens = tokens
                 else:
                     mps_fast_2d = False
-            if not mps_fast_2d and (sh or sw):
-                # The generic path expects its caller to pad and shift before attention.
-                padded = _pad_swin3d(x, pad_h, pad_w) if has_pad else x
-                shifted = _cyclic_shift_3d(padded, (0, -sh, -sw))
-                result = self(shifted, t_stride=t_stride, region_groups=region_groups)
-                return _cyclic_shift_3d(result, (0, sh, sw))[:, :, :H, :W, :].contiguous()
         if mps_fast_2d:
             cos, sin = self.rope.get_cos_sin(1, w, w, device=x.device, t_stride=t_stride)
             q, k = _apply_qk_norm_rope(
@@ -1838,21 +1779,13 @@ class SwinAttention3D(nn.Module):
                 attn = _sdpa_with_region_groups(q, k, v, *region_groups)
             else:
                 attn = _mps_sdpa(q, k, v)
+            attn = self.attn_gate.forward_flat(gate_tokens, attn, precomputed_logits=gate_logits)
+            attn = self.proj(attn)
             osh, osw = out_shift if out_shift is not None else (sh, sw)
             H_out, W_out = out_hw if out_hw is not None else (H, W)
-            unp = window_unpartition_gate_roll_crop_2d(
-                attn, gate_map_2d, w, H_out, W_out, Hp, Wp, B, osh, osw,
-                gate_shifted=gate_shifted)
-            if unp is not None:
-                return self.proj(unp).unsqueeze(1)
-            g_src = gate_map_2d
-            if g_src.shape[1] != Hp or g_src.shape[2] != Wp:
-                g_src = F.pad(g_src, (0, 0, 0, Wp - g_src.shape[2], 0, Hp - g_src.shape[1]))
-            if (not gate_shifted) and (sh or sw):
-                g_src = _cyclic_shift_2d(g_src, (-sh, -sw))
-            gw, _ = window_partition_2d(g_src, w)
-            attn = self.attn_gate.forward_flat(None, attn, precomputed_logits=gw.reshape(nW_total, N, self.num_heads))
-            attn = self.proj(attn)
+            fast_out = window_unpartition_roll_crop_2d(attn, w, H_out, W_out, Hp, Wp, B, osh, osw)
+            if fast_out is not None:
+                return fast_out.unsqueeze(1)
             out_w = attn.reshape(nW_total, w, w, C)
             out = window_unpartition_2d(out_w, w, (Hp, Wp), B)
             if osh or osw:
@@ -2776,17 +2709,10 @@ class FullAttention3D(nn.Module):
         query_chunk = int(getattr(self, 'inference_query_chunk_tokens', 0) or 0)
         if self.qkv_dw is not None:
             y = self.qkv_dw(self.qkv.qkv(x))
-            fast = None
-            if y.device.type == "mps":
-                from .mps_kernels import split_qkv
-                fast = split_qkv(y.reshape(B, N, 3 * C), self.num_heads, self.head_dim)
-            if fast is not None:
-                q, k, v = fast
-            else:
-                qkv = (y.reshape(B, N, 3, self.num_heads, self.head_dim)
-                        .permute(2, 0, 3, 1, 4)
-                        .contiguous())
-                q, k, v = qkv.unbind(dim=0)
+            qkv = (y.reshape(B, N, 3, self.num_heads, self.head_dim)
+                    .permute(2, 0, 3, 1, 4)
+                    .contiguous())
+            q, k, v = qkv.unbind(dim=0)
         else:
             seq = x.reshape(B, N, C)
             q, k, v = self.qkv(seq)
@@ -3239,7 +3165,14 @@ class SwinBlock2D(nn.Module):
             if (x.device.type == "mps" and not self.training
                     and not torch.is_grad_enabled()
                     and x.dtype in (torch.float16, torch.bfloat16)):
-                x = self.attn(x, region_groups=region_groups, shift=(sh, sw))
+                if self.attn.qkv_dw is None:
+                    x = self.attn(x, region_groups=region_groups, shift=(sh, sw))
+                else:
+                    if Hp != H or Wp != W:
+                        x = F.pad(x, (0, 0, 0, Wp - W, 0, Hp - H))
+                    x = _cyclic_shift_2d(x, (-sh, -sw))
+                    x = self.attn(x, region_groups=region_groups,
+                                  out_shift=(sh, sw), out_hw=(H, W))
             else:
                 if Hp != H or Wp != W:
                     x = F.pad(x, (0, 0, 0, Wp - W, 0, Hp - H))
@@ -3497,7 +3430,14 @@ class SwinBlock3D(nn.Module):
                     and x.dtype in (torch.float16, torch.bfloat16)):
                 region_groups = _shifted_region_groups_2d_cached(
                     H, W, Hp, Wp, H_w, sh, sw)
-                x = self.attn(x, t_stride=t_stride, region_groups=region_groups, shift=(sh, sw))
+                if self.attn.qkv_dw is None:
+                    x = self.attn(x, t_stride=t_stride, region_groups=region_groups, shift=(sh, sw))
+                else:
+                    if Hp != H or Wp != W:
+                        x = _pad_swin3d(x, Hp - H, Wp - W)
+                    x = _cyclic_shift_3d(x, (0, -sh, -sw))
+                    x = self.attn(x, t_stride=t_stride, region_groups=region_groups,
+                                  out_shift=(sh, sw), out_hw=(H, W))
             else:
                 if Hp != H or Wp != W:
                     x = _pad_swin3d(x, Hp - H, Wp - W)
@@ -3754,15 +3694,6 @@ class PatchifyConv(nn.Module):
                         cols = F.unfold(x.to(dt), 32, padding=8, stride=16)
                         out = F.linear(cols.transpose(1, 2), weight, bias)
                         return out.to(out_dt).transpose(1, 2).reshape(b, self.conv.out_channels, h_out, w_out)
-                    if b > 1 and row_elems * h_out <= 2**26:
-                        # Process one frame at a time with full unfold instead of slow row-banding.
-                        out = x.new_empty((b, self.conv.out_channels, h_out, w_out), dtype=out_dt)
-                        for bi in range(b):
-                            cols = F.unfold(x[bi:bi + 1].to(dt), 32, padding=8, stride=16)
-                            part = F.linear(cols.transpose(1, 2), weight, bias)
-                            out[bi] = part[0].to(out_dt).transpose(0, 1).reshape(
-                                self.conv.out_channels, h_out, w_out)
-                        return out
                     if row_elems <= 2**26:
                         # Band horizontal output rows so 4K inputs stay within the unfold budget.
                         band_rows = max(1, (2**26) // max(1, b * row_elems))
